@@ -140,6 +140,9 @@ class InternalStockMovementAndDepartmentInventoryTest extends TestCase
 
     public function test_branch_stock_configuration_and_department_setup(): void
     {
+        // 0. Verify test isolation: Database must strictly be common_erp_testing
+        $this->assertEquals('common_erp_testing', \Illuminate\Support\Facades\DB::connection()->getDatabaseName());
+
         // 1. Test Branch Stock Mode Update via Controller
         $response = $this->actingAs($this->adminUser)
             ->withSession(['active_company_id' => $this->company->id])
@@ -932,5 +935,243 @@ class InternalStockMovementAndDepartmentInventoryTest extends TestCase
 
             $response->assertStatus(200);
         }
+    }
+
+    public function test_exact_reconciliation_scenario_with_damaged_and_missing_goods(): void
+    {
+        // Dispatched: 100 kg | Accepted: 92 kg | Damaged: 5 kg | Missing: 3 kg
+        $request = $this->inventoryService->createStockRequest(
+            [
+                'company_id' => $this->company->id,
+                'branch_id' => $this->branch->id,
+                'from_department_id' => $this->productionDept->id,
+                'source_godown_id' => $this->mainWarehouse->id,
+                'from_godown_id' => $this->productionStore->id,
+            ],
+            [['item_id' => $this->testItem->id, 'requested_qty' => 100.000]],
+            $this->adminUser->id
+        );
+
+        $this->inventoryService->approveStockRequest(
+            $request,
+            [['id' => $request->items->first()->id, 'approved_qty' => 100.000]],
+            $this->adminUser->id
+        );
+
+        $transfer = $this->inventoryService->dispatchStockRequest(
+            $request,
+            [['stock_request_item_id' => $request->items->first()->id, 'batch_no' => 'BAT-CHILLI-001', 'dispatch_quantity' => 100.000]],
+            $this->adminUser->id
+        );
+
+        $receivingUser = User::firstOrCreate(
+            ['email' => 'receiver.scenario@test.com'],
+            ['name' => 'Receiver Staff', 'password' => bcrypt('password'), 'company_id' => $this->company->id, 'role_id' => $this->adminUser->role_id, 'is_active' => true]
+        );
+
+        // Receive: Accepted = 92 kg, Damaged = 5 kg
+        // Missing (Shortage) = 100 - (92 + 5) = 3 kg automatically identified
+        $this->inventoryService->receiveTransferWithDiscrepancies(
+            $transfer,
+            [
+                [
+                    'transfer_item_id' => $transfer->items->first()->id,
+                    'received_qty' => 92.000,
+                    'damaged_qty' => 5.000,
+                    'discrepancy_reason' => 'Water damage during road transit',
+                ],
+            ],
+            $receivingUser->id,
+            'Physical delivery check'
+        );
+
+        $transfer->refresh();
+        $this->assertEquals('partially_received', $transfer->status);
+
+        // 1. Verify 92 kg accepted in destination godown active batch
+        $activeBatch = StockBatch::where('godown_id', $this->productionStore->id)
+            ->where('item_id', $this->testItem->id)
+            ->where('batch_no', 'BAT-CHILLI-001')
+            ->first();
+        $this->assertNotNull($activeBatch);
+        $this->assertEquals(92.000, (float)$activeBatch->quantity);
+
+        // 2. Verify 5 kg in destination godown quarantined batch
+        $quarantineBatch = StockBatch::where('godown_id', $this->productionStore->id)
+            ->where('item_id', $this->testItem->id)
+            ->where('status', 'quarantined')
+            ->first();
+        $this->assertNotNull($quarantineBatch);
+        $this->assertEquals(5.000, (float)$quarantineBatch->quantity);
+
+        // 3. Verify two distinct discrepancy records created
+        $damagedDisc = StockDiscrepancy::where('stock_transfer_id', $transfer->id)
+            ->where('discrepancy_type', 'damaged_goods')
+            ->first();
+        $this->assertNotNull($damagedDisc);
+        $this->assertEquals(5.000, (float)$damagedDisc->discrepancy_qty);
+        $this->assertEquals($quarantineBatch->id, $damagedDisc->quarantine_batch_id);
+
+        $shortageDisc = StockDiscrepancy::where('stock_transfer_id', $transfer->id)
+            ->where('discrepancy_type', 'shortage')
+            ->first();
+        $this->assertNotNull($shortageDisc);
+        $this->assertEquals(3.000, (float)$shortageDisc->discrepancy_qty);
+
+        // 4. Authorized manager approves write-off of 5 kg damaged goods
+        $approverUser = User::firstOrCreate(
+            ['email' => 'finance.mgr@test.com'],
+            ['name' => 'Finance Approver', 'password' => bcrypt('password'), 'company_id' => $this->company->id, 'role_id' => $this->adminUser->role_id, 'is_active' => true]
+        );
+
+        $this->inventoryService->approveDiscrepancyWriteOff(
+            $damagedDisc,
+            $approverUser->id,
+            'Damaged stock write-off approved'
+        );
+
+        // Verify quarantined batch reduced to 0
+        $quarantineBatch->refresh();
+        $this->assertEquals(0.000, (float)$quarantineBatch->quantity);
+
+        // Transfer should still be partially_received because 3 kg shortage is unresolved
+        $transfer->refresh();
+        $this->assertEquals('partially_received', $transfer->status);
+
+        // 5. Authorized manager approves write-off of 3 kg shortage
+        $this->inventoryService->approveDiscrepancyWriteOff(
+            $shortageDisc,
+            $approverUser->id,
+            'Transit shortage write-off approved'
+        );
+
+        // 6. Total 100 kg reconciled (92 accepted + 5 damaged resolved + 3 shortage resolved)
+        $transfer->refresh();
+        $this->assertEquals('completed', $transfer->status);
+    }
+
+    public function test_audit_protection_prevents_deletion_of_transfers_items_and_godowns_with_discrepancies(): void
+    {
+        $transfer = StockTransfer::create([
+            'company_id' => $this->company->id,
+            'transfer_no' => 'TRF-AUDIT-DEL-01',
+            'transfer_date' => now()->toDateString(),
+            'source_godown_id' => $this->mainWarehouse->id,
+            'dest_godown_id' => $this->productionStore->id,
+            'status' => 'partially_received',
+            'created_by' => $this->adminUser->id,
+        ]);
+
+        $disc = StockDiscrepancy::create([
+            'company_id' => $this->company->id,
+            'branch_id' => $this->branch->id,
+            'stock_transfer_id' => $transfer->id,
+            'item_id' => $this->testItem->id,
+            'source_godown_id' => $this->mainWarehouse->id,
+            'dest_godown_id' => $this->productionStore->id,
+            'dispatched_qty' => 10.000,
+            'received_qty' => 8.000,
+            'discrepancy_qty' => 2.000,
+            'discrepancy_type' => 'shortage',
+            'reason' => 'Audit protection verification',
+            'status' => 'reported',
+            'created_by' => $this->adminUser->id,
+        ]);
+
+        // Attempting to delete transfer must throw an Exception
+        $transferExceptionThrown = false;
+        try {
+            $transfer->delete();
+        } catch (\Exception $e) {
+            $transferExceptionThrown = true;
+            $this->assertStringContainsString('historical discrepancy audit records exist', $e->getMessage());
+        }
+        $this->assertTrue($transferExceptionThrown);
+
+        // Attempting to delete item must throw an Exception
+        $itemExceptionThrown = false;
+        try {
+            $this->testItem->delete();
+        } catch (\Exception $e) {
+            $itemExceptionThrown = true;
+            $this->assertStringContainsString('historical stock discrepancy audit records exist', $e->getMessage());
+        }
+        $this->assertTrue($itemExceptionThrown);
+
+        // Verify soft deletes on StockDiscrepancy
+        $disc->delete();
+        $this->assertSoftDeleted('stock_discrepancies', ['id' => $disc->id]);
+        $this->assertNotNull(StockDiscrepancy::withTrashed()->find($disc->id));
+    }
+
+    public function test_configurable_approval_authority_and_separation_of_duties_enforcement(): void
+    {
+        $transfer = StockTransfer::create([
+            'company_id' => $this->company->id,
+            'transfer_no' => 'TRF-RBAC-01',
+            'transfer_date' => now()->toDateString(),
+            'source_godown_id' => $this->mainWarehouse->id,
+            'dest_godown_id' => $this->productionStore->id,
+            'status' => 'partially_received',
+            'dispatched_by' => $this->adminUser->id,
+            'created_by' => $this->adminUser->id,
+        ]);
+
+        $reporter = User::firstOrCreate(
+            ['email' => 'reporter.rbac@test.com'],
+            ['name' => 'Reporter User', 'password' => bcrypt('password'), 'company_id' => $this->company->id, 'role_id' => $this->adminUser->role_id, 'is_active' => true]
+        );
+
+        $disc = StockDiscrepancy::create([
+            'company_id' => $this->company->id,
+            'branch_id' => $this->branch->id,
+            'stock_transfer_id' => $transfer->id,
+            'item_id' => $this->testItem->id,
+            'source_godown_id' => $this->mainWarehouse->id,
+            'dest_godown_id' => $this->productionStore->id,
+            'dispatched_qty' => 15.000,
+            'received_qty' => 12.000,
+            'discrepancy_qty' => 3.000,
+            'discrepancy_type' => 'damaged_goods',
+            'reason' => 'Transit damage',
+            'status' => 'under_investigation',
+            'created_by' => $reporter->id,
+        ]);
+
+        // 1. Separation of duties: Reporter cannot approve write-off
+        $sepExceptionThrown = false;
+        try {
+            $this->inventoryService->approveDiscrepancyWriteOff($disc, $reporter->id);
+        } catch (\Exception $e) {
+            $sepExceptionThrown = true;
+            $this->assertStringContainsString('Separation of duties violation', $e->getMessage());
+        }
+        $this->assertTrue($sepExceptionThrown);
+
+        // 2. Separation of duties: Dispatcher cannot approve write-off
+        $dispExceptionThrown = false;
+        try {
+            $this->inventoryService->approveDiscrepancyWriteOff($disc, $this->adminUser->id);
+        } catch (\Exception $e) {
+            $dispExceptionThrown = true;
+            $this->assertStringContainsString('Separation of duties violation', $e->getMessage());
+        }
+        $this->assertTrue($dispExceptionThrown);
+
+        // 3. Rejection & Resubmission Workflow
+        $approver = User::firstOrCreate(
+            ['email' => 'independent.approver@test.com'],
+            ['name' => 'Independent Approver', 'password' => bcrypt('password'), 'company_id' => $this->company->id, 'role_id' => $this->adminUser->role_id, 'is_active' => true]
+        );
+
+        // Reject write-off
+        $this->inventoryService->rejectDiscrepancyWriteOff($disc, $approver->id, 'More photographic evidence required');
+        $disc->refresh();
+        $this->assertEquals('rejected', $disc->status);
+
+        // Resubmit write-off after attaching evidence
+        $this->inventoryService->submitDiscrepancyWriteOff($disc, 'Photographs attached from carrier', $reporter->id);
+        $disc->refresh();
+        $this->assertEquals('pending_approval', $disc->status);
     }
 }

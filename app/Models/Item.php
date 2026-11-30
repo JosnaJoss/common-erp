@@ -64,5 +64,14 @@ class Item extends Model
     {
         return (float) $this->batches()->sum('quantity');
     }
+
+    protected static function booted()
+    {
+        static::deleting(function ($item) {
+            if (\App\Models\StockDiscrepancy::where('item_id', $item->id)->exists()) {
+                throw new \Exception("Cannot delete Item #{$item->name} because historical stock discrepancy audit records exist.");
+            }
+        });
+    }
 }
 

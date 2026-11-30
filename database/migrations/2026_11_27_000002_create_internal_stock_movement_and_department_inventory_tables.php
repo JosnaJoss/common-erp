@@ -57,8 +57,10 @@ return new class extends Migration
             }
         });
 
-        // Modify stock_requests.status to varchar(50) for rich state machine
-        DB::statement("ALTER TABLE stock_requests MODIFY COLUMN status VARCHAR(50) NOT NULL DEFAULT 'requested'");
+        // Modify stock_requests.status to varchar(50) for rich state machine (MySQL/MariaDB)
+        if (DB::getDriverName() === 'mysql') {
+            DB::statement("ALTER TABLE stock_requests MODIFY COLUMN status VARCHAR(50) NOT NULL DEFAULT 'requested'");
+        }
 
         // 4. Stock Request Items Enhancement
         Schema::table('stock_request_items', function (Blueprint $table) {
@@ -95,8 +97,10 @@ return new class extends Migration
             }
         });
 
-        // Modify stock_transfers.status to varchar(50) for rich lifecycle
-        DB::statement("ALTER TABLE stock_transfers MODIFY COLUMN status VARCHAR(50) NOT NULL DEFAULT 'pending'");
+        // Modify stock_transfers.status to varchar(50) for rich lifecycle (MySQL/MariaDB)
+        if (DB::getDriverName() === 'mysql') {
+            DB::statement("ALTER TABLE stock_transfers MODIFY COLUMN status VARCHAR(50) NOT NULL DEFAULT 'pending'");
+        }
 
         // 6. Stock Transfer Items Enhancement
         Schema::table('stock_transfer_items', function (Blueprint $table) {

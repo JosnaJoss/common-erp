@@ -87,11 +87,28 @@ class User extends Authenticatable
         }
 
         return $this->role->permissions()
-            ->where('module', $module)
+            ->where(function ($q) use ($module) {
+                $q->where('module', $module)
+                  ->orWhere('screen', $module);
+            })
             ->where(function ($q) use ($action) {
                 $q->where('action', $action)
-                  ->orWhere('action', 'all');
+                  ->orWhere('action', 'all')
+                  ->orWhere(function ($sub) use ($action) {
+                      if ($action === 'approve_write_off') {
+                          $sub->where('action', 'approve');
+                      }
+                  });
             })
             ->exists();
+    }
+
+    protected static function booted()
+    {
+        static::deleting(function ($user) {
+            if (\App\Models\StockDiscrepancyApproval::where('approver_id', $user->id)->exists()) {
+                throw new \Exception("Cannot delete User #{$user->name} because historical discrepancy approval audit records exist.");
+            }
+        });
     }
 }

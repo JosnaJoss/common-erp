@@ -4,10 +4,11 @@ namespace App\Models;
 
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\SoftDeletes;
 
 class StockDiscrepancy extends Model
 {
-    use HasFactory;
+    use HasFactory, SoftDeletes;
 
     protected $fillable = [
         'company_id',
@@ -17,6 +18,7 @@ class StockDiscrepancy extends Model
         'stock_request_id',
         'item_id',
         'batch_id',
+        'quarantine_batch_id',
         'source_godown_id',
         'dest_godown_id',
         'dispatched_qty',
@@ -78,6 +80,11 @@ class StockDiscrepancy extends Model
     public function batch()
     {
         return $this->belongsTo(StockBatch::class);
+    }
+
+    public function quarantineBatch()
+    {
+        return $this->belongsTo(StockBatch::class, 'quarantine_batch_id');
     }
 
     public function sourceGodown()

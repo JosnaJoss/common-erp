@@ -63,5 +63,14 @@ class Godown extends Model
     {
         return $this->location_type === 'production_unit';
     }
+
+    protected static function booted()
+    {
+        static::deleting(function ($godown) {
+            if (\App\Models\StockDiscrepancy::where('source_godown_id', $godown->id)->orWhere('dest_godown_id', $godown->id)->exists()) {
+                throw new \Exception("Cannot delete Godown #{$godown->name} because historical stock discrepancy audit records exist.");
+            }
+        });
+    }
 }
 

@@ -938,6 +938,11 @@ class InventoryController extends Controller
             abort(403, 'Unauthorized company boundary access.');
         }
 
+        $user = auth()->user();
+        if ($user && !$user->isSuperAdmin() && !$user->hasPermission('discrepancies', 'approve_write_off') && !$user->hasPermission('discrepancies', 'all') && !$user->hasPermission('inventory', 'all')) {
+            abort(403, 'Unauthorized: You do not have permission to approve discrepancy write-offs.');
+        }
+
         $data = $request->validate([
             'remarks' => 'nullable|string',
         ]);
@@ -960,15 +965,24 @@ class InventoryController extends Controller
             abort(403, 'Unauthorized company boundary access.');
         }
 
+        $user = auth()->user();
+        if ($user && !$user->isSuperAdmin() && !$user->hasPermission('discrepancies', 'approve_write_off') && !$user->hasPermission('discrepancies', 'all') && !$user->hasPermission('inventory', 'all')) {
+            abort(403, 'Unauthorized: You do not have permission to review or reject discrepancy write-offs.');
+        }
+
         $data = $request->validate([
             'reason' => 'required|string|min:3',
         ]);
 
-        $inventoryService = new InventoryService();
-        $inventoryService->rejectDiscrepancyWriteOff($discrepancy, auth()->id() ?? 1, $data['reason']);
+        try {
+            $inventoryService = new InventoryService();
+            $inventoryService->rejectDiscrepancyWriteOff($discrepancy, auth()->id() ?? 1, $data['reason']);
 
-        AuditLog::log('inventory', 'discrepancy_writeoff_reject', "Rejected write-off for discrepancy #{$discrepancy->id}");
-        return back()->with('info', "Discrepancy #{$discrepancy->id} write-off rejected.");
+            AuditLog::log('inventory', 'discrepancy_writeoff_reject', "Rejected write-off for discrepancy #{$discrepancy->id}");
+            return back()->with('info', "Discrepancy #{$discrepancy->id} write-off rejected.");
+        } catch (\Exception $e) {
+            return back()->withErrors(['error' => $e->getMessage()]);
+        }
     }
 
     public function discrepancyResolveAdditionalDispatch(Request $request, StockDiscrepancy $discrepancy)
