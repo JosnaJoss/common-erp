@@ -28,19 +28,15 @@ return new class extends Migration
 
     public function down(): void
     {
-        Schema::table('stock_discrepancy_approvals', function (Blueprint $table) {
-            if (Schema::hasColumn('stock_discrepancy_approvals', 'deleted_at')) {
-                $table->dropSoftDeletes();
-            }
-        });
-
+        // Safe rollback: preserve audit integrity. Never silently discard quarantine references or historical soft deletes if records exist.
         Schema::table('stock_discrepancies', function (Blueprint $table) {
             if (Schema::hasColumn('stock_discrepancies', 'quarantine_batch_id')) {
-                $table->dropForeign(['quarantine_batch_id']);
-                $table->dropColumn(['quarantine_batch_id']);
-            }
-            if (Schema::hasColumn('stock_discrepancies', 'deleted_at')) {
-                $table->dropSoftDeletes();
+                // Safely drop foreign key constraint without dropping data column to preserve physical custody links
+                try {
+                    $table->dropForeign(['quarantine_batch_id']);
+                } catch (\Throwable $e) {
+                    // Ignore if foreign key was already dropped or modified
+                }
             }
         });
     }

@@ -85,6 +85,11 @@ class StockTransfer extends Model
         return $this->hasMany(StockTransferItem::class);
     }
 
+    public function receipts()
+    {
+        return $this->hasMany(StockTransferReceipt::class, 'stock_transfer_id');
+    }
+
     protected static function booted()
     {
         static::deleting(function ($transfer) {

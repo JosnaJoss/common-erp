@@ -241,54 +241,65 @@ class InventoryService
     }
 
     /**
-     * Receive / Confirm a stock transfer (inwards stock to destination, marks completed)
+     * Receive / Confirm a stock transfer safely routed through discrepancy-aware receipt validation.
+     * Prevents legacy bypass, validates separation of duties, and ensures transfer cannot be closed with open discrepancies.
      */
     public function receiveTransfer(\App\Models\StockTransfer $transfer, int $userId): void
     {
         DB::transaction(function () use ($transfer, $userId) {
+            $transfer = StockTransfer::where('id', $transfer->id)->lockForUpdate()->first();
+            if (!$transfer) {
+                throw new Exception("Stock transfer record not found.");
+            }
+
             if ($transfer->status === 'completed') {
                 throw new Exception("Transfer is already completed.");
+            }
+
+            // Enforce separation of duties: Dispatcher cannot confirm receipt unless super-admin
+            if ($transfer->dispatched_by && $transfer->dispatched_by === $userId) {
+                $user = \App\Models\User::find($userId);
+                if ($user && !$user->isSuperAdmin()) {
+                    throw new Exception("Separation of duties violation: The dispatcher cannot confirm receipt on behalf of the receiving department.");
+                }
+            }
+
+            // Prevent blind full receipt if unresolved discrepancies exist
+            $hasOpenDiscrepancies = StockDiscrepancy::where('stock_transfer_id', $transfer->id)
+                ->whereNotIn('status', ['resolved', 'cancelled'])
+                ->exists();
+            if ($hasOpenDiscrepancies) {
+                throw new Exception("Cannot perform standard full receipt on Transfer #{$transfer->transfer_no} because unresolved discrepancies exist. Perform receipt count verification.");
             }
 
             // If not yet dispatched, dispatch it first so source stock is cleanly deducted
             if ($transfer->status === 'pending') {
                 $this->dispatchTransfer($transfer, $userId);
+                $transfer->refresh();
             }
 
+            // Build validated receipt lines based on outstanding in-transit quantities
+            $receivedLines = [];
             foreach ($transfer->items as $item) {
-                $batchNo = $item->batch ? $item->batch->batch_no : 'DEFAULT';
-                $sourceBatch = StockBatch::where('godown_id', $transfer->source_godown_id)
-                    ->where('item_id', $item->item_id)
-                    ->where('batch_no', $batchNo)
-                    ->first();
-                $unitCost = $sourceBatch ? (float)$sourceBatch->cost_price : 0;
+                $outstanding = (float)$item->in_transit_qty > 0 
+                    ? (float)$item->in_transit_qty 
+                    : ((float)$item->dispatched_qty > 0 ? (float)$item->dispatched_qty : (float)$item->quantity);
 
-                $this->recordInward(
-                    $transfer->company_id,
-                    $transfer->dest_branch_id,
-                    $transfer->dest_godown_id,
-                    $item->item_id,
-                    (float)$item->quantity,
-                    $unitCost,
-                    $batchNo,
-                    $sourceBatch?->expiry_date?->toDateString(),
-                    'StockTransfer',
-                    $transfer->id,
-                    $transfer->transfer_no,
-                    "Received from Godown #{$transfer->source_godown_id}"
-                );
-
-                $item->update([
-                    'received_qty' => $item->dispatched_qty > 0 ? $item->dispatched_qty : $item->quantity,
-                    'in_transit_qty' => 0,
-                ]);
+                $receivedLines[] = [
+                    'transfer_item_id' => $item->id,
+                    'received_qty' => $outstanding,
+                    'damaged_qty' => 0.0,
+                    'shortage_qty' => 0.0,
+                ];
             }
 
-            $transfer->update([
-                'status' => 'completed',
-                'received_by' => $userId,
-                'received_at' => now(),
-            ]);
+            // Delegate to discrepancy-aware receiving engine to ensure consistent inventory ledger and receipt auditing
+            $this->receiveTransferWithDiscrepancies(
+                $transfer,
+                $receivedLines,
+                $userId,
+                'Full delivery receipt confirmed'
+            );
         });
     }
 
@@ -602,6 +613,8 @@ class InventoryService
 
     /**
      * Confirm receipt of transfer with discrepancy reporting (Receiver side confirmation).
+     * Supports multiple partial receipts without falsely classifying in-transit stock as missing.
+     * Records each receipt event as a separate traceable StockTransferReceipt.
      */
     public function receiveTransferWithDiscrepancies(
         StockTransfer $transfer,
@@ -611,6 +624,9 @@ class InventoryService
     ): void {
         DB::transaction(function () use ($transfer, $receivedLines, $userId, $receiverRemarks) {
             $transfer = StockTransfer::where('id', $transfer->id)->lockForUpdate()->first();
+            if (!$transfer) {
+                throw new Exception("Stock transfer record not found.");
+            }
 
             if (!in_array($transfer->status, ['in_transit', 'partially_received', 'pending'])) {
                 throw new Exception("Transfer status '{$transfer->status}' is not eligible for receipt.");
@@ -623,6 +639,17 @@ class InventoryService
                     throw new Exception("Separation of duties violation: The dispatcher cannot confirm receipt on behalf of the receiving department.");
                 }
             }
+
+            // 1. Create traceable receipt header
+            $receiptNo = 'RCPT-' . date('Ymd') . '-' . strtoupper(bin2hex(random_bytes(3)));
+            $receipt = \App\Models\StockTransferReceipt::create([
+                'company_id' => $transfer->company_id,
+                'stock_transfer_id' => $transfer->id,
+                'receipt_no' => $receiptNo,
+                'receipt_date' => now()->toDateString(),
+                'received_by' => $userId,
+                'receiver_remarks' => $receiverRemarks,
+            ]);
 
             $hasDiscrepancies = false;
             $allCompleted = true;
@@ -644,25 +671,67 @@ class InventoryService
                 $alreadyDamaged = (float)$transferItem->damaged_qty;
                 $currentInTransit = (float)$transferItem->in_transit_qty;
 
-                // Validate if line already fully accounted for
+                // Validate if line already fully accounted for or not in current receipt
                 if ($currentInTransit <= 0 && $line !== null) {
                     continue;
                 }
-
-                $receivedQty = $line !== null ? (float)($line['received_qty'] ?? 0) : $currentInTransit;
-                $damagedQty = $line !== null ? (float)($line['damaged_qty'] ?? 0) : 0;
-
-                if ($receivedQty < 0 || $damagedQty < 0) {
-                    throw new Exception("Received and damaged quantities cannot be negative for Item #{$transferItem->item_id}.");
+                if ($line === null) {
+                    // Line was not received in this partial delivery; remains in transit
+                    if ($currentInTransit > 0) {
+                        $allCompleted = false;
+                    }
+                    continue;
                 }
 
-                if ($receivedQty + $damagedQty > $currentInTransit + 0.0001) {
-                    throw new Exception("Accepted received plus damaged quantity cannot exceed outstanding in-transit quantity ({$currentInTransit}) for Item #{$transferItem->item_id}.");
+                $receivedQty = max(0.0, (float)($line['received_qty'] ?? 0));
+                $damagedQty = max(0.0, (float)($line['damaged_qty'] ?? 0));
+
+                // Critical: Only treat as shortage if explicitly reported as shortage.
+                // Otherwise unreceived goods remain legitimately in transit across multiple partial deliveries.
+                if (isset($line['shortage_qty'])) {
+                    $shortageQty = max(0.0, (float)$line['shortage_qty']);
+                } elseif (!empty($line['is_final_receipt']) || !empty($line['report_shortage'])) {
+                    $shortageQty = max(0.0, round($currentInTransit - ($receivedQty + $damagedQty), 3));
+                } else {
+                    $shortageQty = 0.0;
                 }
 
-                $shortageQty = max(0.0, round($currentInTransit - ($receivedQty + $damagedQty), 3));
+                if ($receivedQty < 0 || $damagedQty < 0 || $shortageQty < 0) {
+                    throw new Exception("Quantities cannot be negative for Item #{$transferItem->item_id}.");
+                }
 
-                // 1. Inward accepted sound stock into destination godown (active batch)
+                $totalAccountedInThisReceipt = round($receivedQty + $damagedQty + $shortageQty, 3);
+                if ($totalAccountedInThisReceipt <= 0) {
+                    if ($currentInTransit > 0) {
+                        $allCompleted = false;
+                    }
+                    continue;
+                }
+
+                if ($totalAccountedInThisReceipt > $currentInTransit + 0.0001) {
+                    throw new Exception("Total receipt quantity ({$totalAccountedInThisReceipt}) exceeds outstanding in-transit quantity ({$currentInTransit}) for Item #{$transferItem->item_id}.");
+                }
+
+                if ($alreadyReceived + $receivedQty > $dispatchedQty + 0.0001) {
+                    throw new Exception("Cumulative received quantity cannot exceed dispatched quantity ({$dispatchedQty}) for Item #{$transferItem->item_id}.");
+                }
+
+                // Remaining in-transit quantity after this receipt event
+                $newInTransit = max(0.0, round($currentInTransit - $totalAccountedInThisReceipt, 3));
+
+                // 2. Record traceable receipt item
+                \App\Models\StockTransferReceiptItem::create([
+                    'stock_transfer_receipt_id' => $receipt->id,
+                    'stock_transfer_item_id' => $transferItem->id,
+                    'item_id' => $transferItem->item_id,
+                    'batch_id' => $transferItem->batch_id,
+                    'received_qty' => $receivedQty,
+                    'damaged_qty' => $damagedQty,
+                    'shortage_qty' => $shortageQty,
+                    'remarks' => $line['remarks'] ?? null,
+                ]);
+
+                // 3. Inward accepted sound stock into destination godown (active batch)
                 if ($receivedQty > 0) {
                     $sourceBatch = $transferItem->batch;
                     $batchNo = $sourceBatch ? $sourceBatch->batch_no : 'DEFAULT';
@@ -681,11 +750,11 @@ class InventoryService
                         'StockTransfer',
                         $transfer->id,
                         $transfer->transfer_no,
-                        "Accepted goods received from Godown #{$transfer->source_godown_id}"
+                        "Accepted goods received on {$receiptNo} from Godown #{$transfer->source_godown_id}"
                     );
                 }
 
-                // 2. Physical Custody Tracking for Damaged Goods (Quarantined Batch at Destination Godown)
+                // 4. Physical Custody Tracking for Damaged Goods (Quarantined Batch at Destination Godown)
                 $quarantineBatch = null;
                 if ($damagedQty > 0) {
                     $sourceBatch = $transferItem->batch;
@@ -706,7 +775,7 @@ class InventoryService
                         'StockTransfer',
                         $transfer->id,
                         $transfer->transfer_no,
-                        "Damaged goods received into quarantine from Godown #{$transfer->source_godown_id}"
+                        "Damaged goods received into quarantine on {$receiptNo} from Godown #{$transfer->source_godown_id}"
                     );
 
                     $quarantineBatch = StockBatch::where('godown_id', $transfer->dest_godown_id)
@@ -718,10 +787,9 @@ class InventoryService
                     }
                 }
 
-                // 3. Update transfer item metrics
+                // 5. Update transfer item metrics cumulatively
                 $newReceivedTotal = $alreadyReceived + $receivedQty;
                 $newDamagedTotal = $alreadyDamaged + $damagedQty;
-                $newInTransit = max(0.0, round($currentInTransit - ($receivedQty + $damagedQty + $shortageQty), 3));
 
                 $transferItem->update([
                     'received_qty' => $newReceivedTotal,
@@ -730,12 +798,12 @@ class InventoryService
                     'in_transit_qty' => $newInTransit,
                 ]);
 
-                // 4. Update stock request item received quantity
-                if ($transferItem->requestItem) {
+                // 6. Update stock request item received quantity
+                if ($transferItem->requestItem && $receivedQty > 0) {
                     $transferItem->requestItem->increment('received_qty', $receivedQty);
                 }
 
-                // 5. Record Damaged Goods Discrepancy (Physical custody at destination godown)
+                // 7. Record Damaged Goods Discrepancy (Physical custody at destination godown)
                 if ($damagedQty > 0) {
                     $hasDiscrepancies = true;
                     $existingDamaged = StockDiscrepancy::where('stock_transfer_item_id', $transferItem->id)
@@ -745,6 +813,7 @@ class InventoryService
 
                     if ($existingDamaged) {
                         $existingDamaged->increment('discrepancy_qty', $damagedQty);
+                        $existingDamaged->increment('original_discrepancy_qty', $damagedQty);
                     } else {
                         StockDiscrepancy::create([
                             'company_id' => $transfer->company_id,
@@ -760,6 +829,8 @@ class InventoryService
                             'dispatched_qty' => $dispatchedQty,
                             'received_qty' => $receivedQty,
                             'discrepancy_qty' => $damagedQty,
+                            'original_discrepancy_qty' => $damagedQty,
+                            'resolved_qty' => 0.0,
                             'discrepancy_type' => 'damaged_goods',
                             'reason' => $line['discrepancy_reason'] ?? 'Damaged goods upon delivery verification',
                             'remarks' => $line['remarks'] ?? $receiverRemarks,
@@ -769,7 +840,7 @@ class InventoryService
                     }
                 }
 
-                // 6. Record Missing Goods Discrepancy (Transit Shortage)
+                // 8. Record Missing Goods Discrepancy (Transit Shortage) ONLY when explicitly reported
                 if ($shortageQty > 0) {
                     $hasDiscrepancies = true;
                     $existingShortage = StockDiscrepancy::where('stock_transfer_item_id', $transferItem->id)
@@ -779,6 +850,7 @@ class InventoryService
 
                     if ($existingShortage) {
                         $existingShortage->increment('discrepancy_qty', $shortageQty);
+                        $existingShortage->increment('original_discrepancy_qty', $shortageQty);
                     } else {
                         StockDiscrepancy::create([
                             'company_id' => $transfer->company_id,
@@ -793,8 +865,10 @@ class InventoryService
                             'dispatched_qty' => $dispatchedQty,
                             'received_qty' => $receivedQty,
                             'discrepancy_qty' => $shortageQty,
+                            'original_discrepancy_qty' => $shortageQty,
+                            'resolved_qty' => 0.0,
                             'discrepancy_type' => 'shortage',
-                            'reason' => 'Missing goods upon delivery verification (transit shortage)',
+                            'reason' => $line['discrepancy_reason'] ?? 'Missing goods upon delivery verification (transit shortage)',
                             'remarks' => $line['remarks'] ?? $receiverRemarks,
                             'status' => 'reported',
                             'created_by' => $userId,
@@ -841,14 +915,29 @@ class InventoryService
 
     /**
      * Submit discrepancy for write-off approval.
+     * Enforces reliable costing validation without artificial fallbacks.
      */
     public function submitDiscrepancyWriteOff(StockDiscrepancy $discrepancy, string $reason, int $userId): void
     {
         DB::transaction(function () use ($discrepancy, $reason, $userId) {
             $discrepancy = StockDiscrepancy::where('id', $discrepancy->id)->lockForUpdate()->first();
+            if (!$discrepancy) {
+                throw new Exception("Discrepancy record not found.");
+            }
 
             if (!in_array($discrepancy->status, ['reported', 'under_investigation', 'rejected'])) {
                 throw new Exception("Discrepancy #{$discrepancy->id} cannot be submitted for write-off from status '{$discrepancy->status}'.");
+            }
+
+            $qty = (float)$discrepancy->discrepancy_qty;
+            if ($qty <= 0) {
+                throw new Exception("Write-off quantity must be greater than zero.");
+            }
+
+            // Zero artificial fallback: Verify reliable costing exists
+            $unitCost = $this->resolveUnitCost($discrepancy->batch, $discrepancy->item);
+            if ($unitCost <= 0) {
+                throw new Exception("Cannot submit write-off request: Missing reliable inventory valuation for Item '{$discrepancy->item->name}'. Establish an authorized cost in item master or batch before submitting.");
             }
 
             $discrepancy->update([
@@ -862,14 +951,16 @@ class InventoryService
                 'approver_id' => $userId,
                 'action' => 'submitted',
                 'decision_remarks' => $reason,
-                'quantity' => $discrepancy->discrepancy_qty,
-                'estimated_value' => round((float)$discrepancy->discrepancy_qty * ((float)($discrepancy->batch?->cost_price ?? $discrepancy->item->cost_price ?? 10)), 2),
+                'quantity' => $qty,
+                'estimated_value' => round($qty * $unitCost, 2),
             ]);
         });
     }
 
     /**
      * Approve discrepancy write-off with double-entry accounting journal posting.
+     * Enforces formal approval status, strict physical quarantine checks without silent zeroing,
+     * locks batch records, eliminates artificial valuation fallbacks, and tracks physical disposition.
      */
     public function approveDiscrepancyWriteOff(StockDiscrepancy $discrepancy, int $userId, ?string $remarks = null): void
     {
@@ -882,12 +973,37 @@ class InventoryService
             if ($discrepancy->status === 'resolved') {
                 throw new Exception("Discrepancy #{$discrepancy->id} has already been resolved.");
             }
+            if ($discrepancy->status === 'cancelled') {
+                throw new Exception("Discrepancy #{$discrepancy->id} has been cancelled and cannot be approved.");
+            }
 
             if ($discrepancy->stock_adjustment_id) {
                 throw new Exception("Stock adjustment has already been created for Discrepancy #{$discrepancy->id}.");
             }
 
-            // 1. Authorization check using configurable role-based permission
+            // 1. Strict Separation of duties check: Reporter, dispatcher, receiver, or requester can NEVER approve write-off
+            $submittedBy = StockDiscrepancyApproval::where('stock_discrepancy_id', $discrepancy->id)
+                ->where('action', 'submitted')
+                ->latest()
+                ->value('approver_id');
+
+            $transfer = $discrepancy->transfer;
+            $dispatcherId = $transfer?->dispatched_by;
+            $receiverId = $transfer?->received_by;
+
+            if (($discrepancy->created_by && $discrepancy->created_by === $userId) ||
+                ($submittedBy && (int)$submittedBy === $userId) ||
+                ($dispatcherId && (int)$dispatcherId === $userId) ||
+                ($receiverId && (int)$receiverId === $userId)) {
+                throw new Exception("Separation of duties violation: The user who reported, received, dispatched, or requested the discrepancy write-off cannot approve it.");
+            }
+
+            // 2. Enforce formal approval workflow: must be in 'pending_approval' status
+            if ($discrepancy->status !== 'pending_approval') {
+                throw new Exception("Discrepancy #{$discrepancy->id} must be formally submitted for approval before it can be approved. Current status: '{$discrepancy->status}'. Submit the discrepancy first.");
+            }
+
+            // 3. Authorization check using configurable role-based permission
             $user = \App\Models\User::find($userId);
             if (!$user) {
                 throw new Exception("Approver user not found.");
@@ -906,39 +1022,55 @@ class InventoryService
                 }
             }
 
-            // 2. Strict Separation of duties check
-            $submittedBy = StockDiscrepancyApproval::where('stock_discrepancy_id', $discrepancy->id)
-                ->where('action', 'submitted')
-                ->latest()
-                ->value('approver_id');
-
-            $transfer = $discrepancy->transfer;
-            $dispatcherId = $transfer?->dispatched_by;
-            $receiverId = $transfer?->received_by;
-
-            if (($discrepancy->created_by && $discrepancy->created_by === $userId) ||
-                ($submittedBy && (int)$submittedBy === $userId) ||
-                ($dispatcherId && (int)$dispatcherId === $userId) ||
-                ($receiverId && (int)$receiverId === $userId)) {
-                throw new Exception("Separation of duties violation: The user who reported, received, dispatched, or requested the discrepancy write-off cannot approve it.");
-            }
-
             $companyId = $discrepancy->company_id;
             $qty = (float)$discrepancy->discrepancy_qty;
-            $unitCost = (float)($discrepancy->batch?->cost_price ?? $discrepancy->item->cost_price ?? 10.0);
-            if ($unitCost <= 0) $unitCost = 10.0;
+            if ($qty <= 0) {
+                throw new Exception("Write-off quantity must be greater than zero.");
+            }
+
+            // 4. Valuation Check: Zero artificial fallbacks. Reliable costing is mandatory.
+            $unitCost = $this->resolveUnitCost($discrepancy->batch, $discrepancy->item);
+            if ($unitCost <= 0) {
+                throw new Exception("Cannot approve financial write-off: Missing reliable inventory valuation. No cost price established for Batch #{$discrepancy->batch_id} or Item '{$discrepancy->item->name}'. Establish an authorized cost in item master or batch before writing off.");
+            }
             $totalLossValue = round($qty * $unitCost, 2);
 
-            $adjNo = 'WO-DISC-' . date('Ymd') . '-' . rand(1000, 9999);
-
-            // Determine adjustment location: Damaged goods are at destination; transit shortages originate from source
             $isDamaged = in_array($discrepancy->discrepancy_type, ['damaged_goods', 'quality_rejection']);
             $targetGodownId = $isDamaged ? $discrepancy->dest_godown_id : $discrepancy->source_godown_id;
             $targetBatchId = ($isDamaged && $discrepancy->quarantine_batch_id) 
                 ? $discrepancy->quarantine_batch_id 
                 : $discrepancy->batch_id;
 
-            // 3. Create Stock Adjustment record
+            // 5. Damaged Stock Write-off Validation & Row Locks: No silent zeroing
+            $qBatch = null;
+            if ($isDamaged) {
+                if (!$discrepancy->quarantine_batch_id) {
+                    throw new Exception("Damaged discrepancy #{$discrepancy->id} does not have an associated quarantine batch.");
+                }
+                $qBatch = StockBatch::where('id', $discrepancy->quarantine_batch_id)->lockForUpdate()->first();
+                if (!$qBatch) {
+                    throw new Exception("Quarantine batch #{$discrepancy->quarantine_batch_id} does not exist in the database.");
+                }
+                if ($qBatch->company_id !== $companyId) {
+                    throw new Exception("Company mismatch: Quarantine batch belongs to company #{$qBatch->company_id}, discrepancy belongs to #{$companyId}.");
+                }
+                if ($qBatch->godown_id !== $discrepancy->dest_godown_id) {
+                    throw new Exception("Location mismatch: Quarantine batch is in Godown #{$qBatch->godown_id}, expected destination Godown #{$discrepancy->dest_godown_id}.");
+                }
+                if ($qBatch->item_id !== $discrepancy->item_id) {
+                    throw new Exception("Item mismatch: Quarantine batch item is #{$qBatch->item_id}, expected #{$discrepancy->item_id}.");
+                }
+                $availableQ = (float)$qBatch->quantity;
+                if ($qty > $availableQ + 0.0001) {
+                    throw new Exception("Requested write-off quantity ({$qty}) exceeds available quarantine batch balance ({$availableQ}) for Quarantine Batch #{$qBatch->id}. Silent reduction to zero is rejected.");
+                }
+                $newQ = max(0.0, round($availableQ - $qty, 3));
+                $qBatch->update(['quantity' => $newQ]);
+            }
+
+            $adjNo = 'WO-DISC-' . date('Ymd') . '-' . rand(1000, 9999);
+
+            // 6. Create Stock Adjustment record
             $adj = StockAdjustment::create([
                 'company_id' => $companyId,
                 'branch_id' => $discrepancy->branch_id,
@@ -956,40 +1088,34 @@ class InventoryService
                 'stock_adjustment_id' => $adj->id,
                 'item_id' => $discrepancy->item_id,
                 'batch_id' => $targetBatchId,
-                'current_stock' => 0,
-                'actual_stock' => 0,
+                'current_stock' => $isDamaged ? (float)($qBatch->quantity ?? 0) + $qty : 0,
+                'actual_stock' => $isDamaged ? (float)($qBatch->quantity ?? 0) : 0,
                 'adjustment_qty' => $qty,
                 'type' => 'decrease',
             ]);
 
-            // If writing off physically held damaged/quarantined stock, deduct the quarantined batch balance
-            if ($isDamaged && $discrepancy->quarantine_batch_id) {
-                $qBatch = StockBatch::find($discrepancy->quarantine_batch_id);
-                if ($qBatch) {
-                    $newQ = max(0.0, (float)$qBatch->quantity - $qty);
-                    $qBatch->update(['quantity' => $newQ]);
-
-                    StockMovement::create([
-                        'company_id' => $companyId,
-                        'branch_id' => $discrepancy->branch_id,
-                        'godown_id' => $targetGodownId,
-                        'item_id' => $discrepancy->item_id,
-                        'batch_id' => $qBatch->id,
-                        'movement_date' => now()->toDateString(),
-                        'movement_type' => 'adjustment_sub',
-                        'reference_type' => 'StockAdjustment',
-                        'reference_id' => $adj->id,
-                        'reference_no' => $adjNo,
-                        'quantity' => -$qty,
-                        'unit_cost' => $unitCost,
-                        'balance_after' => $newQ,
-                        'remarks' => "Loss write-off from quarantine batch for Discrepancy #{$discrepancy->id}",
-                        'created_by' => $userId,
-                    ]);
-                }
+            // Record movement for quarantine reduction
+            if ($isDamaged && $qBatch) {
+                StockMovement::create([
+                    'company_id' => $companyId,
+                    'branch_id' => $discrepancy->branch_id,
+                    'godown_id' => $targetGodownId,
+                    'item_id' => $discrepancy->item_id,
+                    'batch_id' => $qBatch->id,
+                    'movement_date' => now()->toDateString(),
+                    'movement_type' => 'adjustment_sub',
+                    'reference_type' => 'StockAdjustment',
+                    'reference_id' => $adj->id,
+                    'reference_no' => $adjNo,
+                    'quantity' => -$qty,
+                    'unit_cost' => $unitCost,
+                    'balance_after' => $qBatch->quantity,
+                    'remarks' => "Loss write-off from quarantine batch for Discrepancy #{$discrepancy->id}",
+                    'created_by' => $userId,
+                ]);
             }
 
-            // 4. Post financial double-entry journal
+            // 7. Post financial double-entry journal
             if ($totalLossValue > 0) {
                 $accountingService = new AccountingService();
                 $stockAssetLedger = $accountingService->getOrCreateStandardLedger(
@@ -1034,10 +1160,12 @@ class InventoryService
                 $adj->update(['journal_entry_id' => $jv->id]);
             }
 
-            // 5. Update Discrepancy & Approval history
+            // 8. Update Discrepancy & Approval history with physical disposition
             $discrepancy->update([
                 'status' => 'resolved',
                 'resolution_type' => 'loss_write_off',
+                'physical_disposition' => 'physically_disposed_and_scrapped',
+                'resolved_qty' => (float)$discrepancy->resolved_qty + $qty,
                 'stock_adjustment_id' => $adj->id,
                 'resolved_by' => $userId,
                 'resolved_at' => now(),
@@ -1052,8 +1180,8 @@ class InventoryService
                 'estimated_value' => $totalLossValue,
             ]);
 
-            // 6. Check if parent transfer has all discrepancies resolved AND zero remaining in-transit
-            $parentTransfer = $discrepancy->transfer;
+            // 9. Check parent transfer completion
+            $parentTransfer = StockTransfer::where('id', $discrepancy->stock_transfer_id)->lockForUpdate()->first();
             $unresolvedCount = StockDiscrepancy::where('stock_transfer_id', $parentTransfer->id)
                 ->whereNotIn('status', ['resolved', 'cancelled'])
                 ->count();
@@ -1074,6 +1202,9 @@ class InventoryService
     {
         DB::transaction(function () use ($discrepancy, $userId, $reason) {
             $discrepancy = StockDiscrepancy::where('id', $discrepancy->id)->lockForUpdate()->first();
+            if (!$discrepancy) {
+                throw new Exception("Discrepancy record not found.");
+            }
 
             $user = \App\Models\User::find($userId);
             if ($user && !$user->isSuperAdmin()) {
@@ -1094,6 +1225,8 @@ class InventoryService
                 throw new Exception("Separation of duties violation: The user who reported the discrepancy cannot review or reject it.");
             }
 
+            $unitCost = $this->resolveUnitCost($discrepancy->batch, $discrepancy->item);
+
             $discrepancy->update([
                 'status' => 'rejected',
                 'investigation_remarks' => "Write-off rejected: {$reason}",
@@ -1105,7 +1238,7 @@ class InventoryService
                 'action' => 'rejected',
                 'decision_remarks' => $reason,
                 'quantity' => $discrepancy->discrepancy_qty,
-                'estimated_value' => round((float)$discrepancy->discrepancy_qty * ((float)($discrepancy->batch?->cost_price ?? $discrepancy->item->cost_price ?? 10)), 2),
+                'estimated_value' => round((float)$discrepancy->discrepancy_qty * $unitCost, 2),
             ]);
         });
     }
@@ -1192,6 +1325,8 @@ class InventoryService
 
     /**
      * Resolve discrepancy when confirmed received in separate delivery.
+     * Supports multiple partial separate deliveries, preserving original discrepancy history
+     * and keeping the discrepancy and transfer open until the full quantity is reconciled.
      */
     public function resolveDiscrepancySeparateDelivery(
         StockDiscrepancy $discrepancy,
@@ -1200,14 +1335,33 @@ class InventoryService
         string $notes
     ): void {
         DB::transaction(function () use ($discrepancy, $deliveredQty, $userId, $notes) {
-            if ($deliveredQty <= 0 || $deliveredQty > (float)$discrepancy->discrepancy_qty) {
-                throw new Exception("Delivered quantity must be between 0.001 and {$discrepancy->discrepancy_qty}.");
+            $discrepancy = StockDiscrepancy::where('id', $discrepancy->id)->lockForUpdate()->first();
+            if (!$discrepancy) {
+                throw new Exception("Discrepancy record not found.");
+            }
+
+            if (in_array($discrepancy->status, ['resolved', 'cancelled'])) {
+                throw new Exception("Discrepancy #{$discrepancy->id} is already {$discrepancy->status}.");
+            }
+
+            // Preserve original discrepancy quantity for audit history
+            if ($discrepancy->original_discrepancy_qty === null || (float)$discrepancy->original_discrepancy_qty <= 0) {
+                $discrepancy->original_discrepancy_qty = $discrepancy->discrepancy_qty;
+            }
+
+            $currentOutstanding = (float)$discrepancy->discrepancy_qty;
+            if ($deliveredQty <= 0) {
+                throw new Exception("Delivered quantity must be greater than zero.");
+            }
+            if ($deliveredQty > $currentOutstanding + 0.0001) {
+                throw new Exception("Delivered quantity ({$deliveredQty}) exceeds outstanding discrepancy quantity ({$currentOutstanding}).");
             }
 
             // Inward delivered stock to destination godown
             $sourceBatch = $discrepancy->batch;
             $batchNo = $sourceBatch ? $sourceBatch->batch_no : 'DEFAULT';
-            $unitCost = $sourceBatch ? (float)$sourceBatch->cost_price : 0;
+            $unitCost = $this->resolveUnitCost($sourceBatch, $discrepancy->item);
+            $deliveryRef = 'DELIV-DISC-' . $discrepancy->id . '-' . date('Ymd') . '-' . strtoupper(bin2hex(random_bytes(2)));
 
             $this->recordInward(
                 $discrepancy->company_id,
@@ -1220,53 +1374,186 @@ class InventoryService
                 $sourceBatch?->expiry_date?->toDateString(),
                 'StockDiscrepancy',
                 $discrepancy->id,
-                "DELIV-DISC-{$discrepancy->id}",
+                $deliveryRef,
                 "Separate delivery confirmed: {$notes}"
             );
 
-            // Update transfer item received quantity
+            // Update transfer item received quantity & shortage quantity
             if ($discrepancy->transferItem) {
-                $discrepancy->transferItem->increment('received_qty', $deliveredQty);
-                $discrepancy->transferItem->decrement('shortage_qty', min($deliveredQty, (float)$discrepancy->transferItem->shortage_qty));
+                $tItem = StockTransferItem::where('id', $discrepancy->transferItem->id)->lockForUpdate()->first();
+                $tItem->increment('received_qty', $deliveredQty);
+                $tItem->decrement('shortage_qty', min($deliveredQty, (float)$tItem->shortage_qty));
             }
 
-            $discrepancy->update([
-                'status' => 'resolved',
-                'resolution_type' => 'separate_delivery',
-                'resolution_notes' => $notes,
-                'resolved_by' => $userId,
-                'resolved_at' => now(),
+            // Calculate new balances
+            $newOutstanding = max(0.0, round($currentOutstanding - $deliveredQty, 3));
+            $newResolvedQty = (float)$discrepancy->resolved_qty + $deliveredQty;
+            $isFullyResolved = ($newOutstanding <= 0.0001);
+
+            // Record each delivery independently in audit history
+            StockDiscrepancyApproval::create([
+                'stock_discrepancy_id' => $discrepancy->id,
+                'approver_id' => $userId,
+                'action' => 'separate_delivery',
+                'decision_remarks' => "Partial delivery of {$deliveredQty} units confirmed (Remaining: {$newOutstanding} units). Notes: {$notes}",
+                'quantity' => $deliveredQty,
+                'estimated_value' => round($deliveredQty * $unitCost, 2),
             ]);
 
-            // Re-evaluate parent transfer status
-            $unresolvedCount = StockDiscrepancy::where('stock_transfer_id', $discrepancy->stock_transfer_id)
+            $discrepancy->update([
+                'discrepancy_qty' => $newOutstanding,
+                'resolved_qty' => $newResolvedQty,
+                'original_discrepancy_qty' => $discrepancy->original_discrepancy_qty,
+                'status' => $isFullyResolved ? 'resolved' : 'under_investigation',
+                'resolution_type' => 'separate_delivery',
+                'physical_disposition' => $isFullyResolved ? 'delivered_and_stocked' : 'partially_delivered',
+                'resolution_notes' => $isFullyResolved ? $notes : "Partial delivery of {$deliveredQty} confirmed. Outstanding: {$newOutstanding}. Notes: {$notes}",
+                'resolved_by' => $isFullyResolved ? $userId : $discrepancy->resolved_by,
+                'resolved_at' => $isFullyResolved ? now() : $discrepancy->resolved_at,
+            ]);
+
+            // Re-evaluate parent transfer status: CANNOT be completed while unresolved quantities remain
+            $parentTransfer = StockTransfer::where('id', $discrepancy->stock_transfer_id)->lockForUpdate()->first();
+            $unresolvedCount = StockDiscrepancy::where('stock_transfer_id', $parentTransfer->id)
                 ->whereNotIn('status', ['resolved', 'cancelled'])
                 ->count();
-            $remainingInTransit = StockTransferItem::where('stock_transfer_id', $discrepancy->stock_transfer_id)
+            $remainingInTransit = StockTransferItem::where('stock_transfer_id', $parentTransfer->id)
                 ->where('in_transit_qty', '>', 0)
                 ->count();
 
             if ($unresolvedCount === 0 && $remainingInTransit === 0) {
-                $discrepancy->transfer->update(['status' => 'completed']);
+                $parentTransfer->update(['status' => 'completed']);
             }
         });
     }
 
     /**
-     * Cancel outstanding discrepancy requirement with proper reconciliation.
+     * Cancel outstanding discrepancy requirement with mandatory physical reconciliation.
+     * Prevents using cancellation to hide shortages; requires explicit physical disposition.
      */
-    public function cancelOutstandingDiscrepancy(StockDiscrepancy $discrepancy, int $userId, string $reason): void
-    {
-        DB::transaction(function () use ($discrepancy, $userId, $reason) {
-            $discrepancy->update([
-                'status' => 'resolved',
-                'resolution_type' => 'cancel_outstanding',
-                'resolution_notes' => "Requirement cancelled: {$reason}",
-                'resolved_by' => $userId,
-                'resolved_at' => now(),
+    public function cancelOutstandingDiscrepancy(
+        StockDiscrepancy $discrepancy,
+        int $userId,
+        string $reason,
+        string $physicalDisposition = 'receipt_count_corrected',
+        ?float $reconciledQty = null
+    ): void {
+        DB::transaction(function () use ($discrepancy, $userId, $reason, $physicalDisposition, $reconciledQty) {
+            $discrepancy = StockDiscrepancy::where('id', $discrepancy->id)->lockForUpdate()->first();
+            if (!$discrepancy) {
+                throw new Exception("Discrepancy record not found.");
+            }
+
+            if (in_array($discrepancy->status, ['resolved', 'cancelled'])) {
+                throw new Exception("Discrepancy #{$discrepancy->id} is already {$discrepancy->status}.");
+            }
+
+            $allowedDispositions = [
+                'confirmed_found_at_source',
+                'confirmed_found_at_destination',
+                'carrier_reimbursed',
+                'receipt_count_corrected',
+                'authorized_requirement_cancelled',
+            ];
+
+            if (!in_array($physicalDisposition, $allowedDispositions)) {
+                throw new Exception("Invalid physical disposition '{$physicalDisposition}'. Permitted outcomes: " . implode(', ', $allowedDispositions));
+            }
+
+            $currentOutstanding = (float)$discrepancy->discrepancy_qty;
+            $qtyToReconcile = $reconciledQty !== null ? (float)$reconciledQty : $currentOutstanding;
+
+            if ($qtyToReconcile <= 0 || $qtyToReconcile > $currentOutstanding + 0.0001) {
+                throw new Exception("Reconciled quantity ({$qtyToReconcile}) must be greater than zero and within outstanding discrepancy ({$currentOutstanding}).");
+            }
+
+            // Authorization check
+            $user = \App\Models\User::find($userId);
+            if (!$user) {
+                throw new Exception("User not found.");
+            }
+            if (!$user->isSuperAdmin() && $user->company_id !== $discrepancy->company_id) {
+                throw new Exception("Unauthorized: User does not belong to the discrepancy's company.");
+            }
+
+            // If physical goods were found at destination, restore them to destination inventory
+            if ($physicalDisposition === 'confirmed_found_at_destination') {
+                $sourceBatch = $discrepancy->batch;
+                $batchNo = $sourceBatch ? $sourceBatch->batch_no : 'DEFAULT';
+                $unitCost = $this->resolveUnitCost($sourceBatch, $discrepancy->item);
+
+                $this->recordInward(
+                    $discrepancy->company_id,
+                    $discrepancy->branch_id,
+                    $discrepancy->dest_godown_id,
+                    $discrepancy->item_id,
+                    $qtyToReconcile,
+                    $unitCost,
+                    $batchNo,
+                    $sourceBatch?->expiry_date?->toDateString(),
+                    'StockDiscrepancy',
+                    $discrepancy->id,
+                    "RECON-FOUND-DEST-{$discrepancy->id}",
+                    "Found at destination godown upon physical re-audit: {$reason}"
+                );
+            } elseif ($physicalDisposition === 'confirmed_found_at_source') {
+                // If goods were found remaining at source godown, restore them to source inventory
+                $sourceBatch = $discrepancy->batch;
+                $batchNo = $sourceBatch ? $sourceBatch->batch_no : 'DEFAULT';
+                $unitCost = $this->resolveUnitCost($sourceBatch, $discrepancy->item);
+
+                $this->recordInward(
+                    $discrepancy->company_id,
+                    $discrepancy->transfer?->source_branch_id ?? $discrepancy->branch_id,
+                    $discrepancy->source_godown_id,
+                    $discrepancy->item_id,
+                    $qtyToReconcile,
+                    $unitCost,
+                    $batchNo,
+                    $sourceBatch?->expiry_date?->toDateString(),
+                    'StockDiscrepancy',
+                    $discrepancy->id,
+                    "RECON-FOUND-SRC-{$discrepancy->id}",
+                    "Found at source godown upon physical re-audit: {$reason}"
+                );
+            }
+
+            // Update transfer item if linked
+            if ($discrepancy->transferItem) {
+                $tItem = StockTransferItem::where('id', $discrepancy->transferItem->id)->lockForUpdate()->first();
+                $tItem->decrement('shortage_qty', min($qtyToReconcile, (float)$tItem->shortage_qty));
+            }
+
+            // Preserve original discrepancy quantity for audit history
+            if ($discrepancy->original_discrepancy_qty === null || (float)$discrepancy->original_discrepancy_qty <= 0) {
+                $discrepancy->original_discrepancy_qty = $discrepancy->discrepancy_qty;
+            }
+
+            $newOutstanding = max(0.0, round($currentOutstanding - $qtyToReconcile, 3));
+            $isFullyResolved = ($newOutstanding <= 0.0001);
+
+            // Record cancellation in approval audit history
+            StockDiscrepancyApproval::create([
+                'stock_discrepancy_id' => $discrepancy->id,
+                'approver_id' => $userId,
+                'action' => 'cancelled',
+                'decision_remarks' => "Disposition: {$physicalDisposition}. Reconciled: {$qtyToReconcile}. Reason: {$reason}",
+                'quantity' => $qtyToReconcile,
+                'estimated_value' => round($qtyToReconcile * $this->resolveUnitCost($discrepancy->batch, $discrepancy->item), 2),
             ]);
 
-            $parentTransfer = $discrepancy->transfer;
+            $discrepancy->update([
+                'discrepancy_qty' => $newOutstanding,
+                'resolved_qty' => (float)$discrepancy->resolved_qty + $qtyToReconcile,
+                'status' => $isFullyResolved ? 'resolved' : 'under_investigation',
+                'resolution_type' => 'cancel_outstanding',
+                'physical_disposition' => $physicalDisposition,
+                'resolution_notes' => "Reconciled [{$physicalDisposition}]: {$reason}",
+                'resolved_by' => $isFullyResolved ? $userId : $discrepancy->resolved_by,
+                'resolved_at' => $isFullyResolved ? now() : $discrepancy->resolved_at,
+            ]);
+
+            $parentTransfer = StockTransfer::where('id', $discrepancy->stock_transfer_id)->lockForUpdate()->first();
             $unresolvedCount = StockDiscrepancy::where('stock_transfer_id', $parentTransfer->id)
                 ->whereNotIn('status', ['resolved', 'cancelled'])
                 ->count();
@@ -1323,6 +1610,30 @@ class InventoryService
             'default_godown_id' => $maintainsStock ? $defaultGodownId : null,
             'source_godown_id' => $sourceGodownId,
         ]);
+    }
+
+    /**
+     * Resolve unit cost from batch or item master pricing with zero artificial fallbacks.
+     */
+    public function resolveUnitCost(?StockBatch $batch, ?Item $item): float
+    {
+        if ($batch && (float)$batch->cost_price > 0) {
+            return (float)$batch->cost_price;
+        }
+
+        if ($item) {
+            if (isset($item->cost_price) && (float)$item->cost_price > 0) {
+                return (float)$item->cost_price;
+            }
+            if (isset($item->normal_price) && (float)$item->normal_price > 0) {
+                return (float)$item->normal_price;
+            }
+            if (isset($item->min_price) && (float)$item->min_price > 0) {
+                return (float)$item->min_price;
+            }
+        }
+
+        return 0.0;
     }
 }
 

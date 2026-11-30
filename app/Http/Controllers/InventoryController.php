@@ -281,9 +281,24 @@ class InventoryController extends Controller
             abort(403, 'Unauthorized access to cross-company stock transfer.');
         }
 
+        // Separation of duties check
+        $userId = auth()->id() ?? 1;
+        if ($transfer->dispatched_by && $transfer->dispatched_by === $userId) {
+            $user = auth()->user();
+            if ($user && !$user->isSuperAdmin()) {
+                return back()->withErrors(['error' => 'Separation of duties violation: The dispatcher cannot confirm receipt on behalf of the receiving department.']);
+            }
+        }
+
+        // Check for open discrepancies
+        if ($transfer->discrepancies()->whereNotIn('status', ['resolved', 'cancelled'])->exists()) {
+            return redirect()->route('inventory.transfers.receipt', $transfer)
+                ->withErrors(['error' => "Transfer {$transfer->transfer_no} has open discrepancies. Perform physical receipt verification."]);
+        }
+
         try {
             $inventoryService = new InventoryService();
-            $inventoryService->receiveTransfer($transfer, auth()->id() ?? 1);
+            $inventoryService->receiveTransfer($transfer, $userId);
             AuditLog::log('inventory', 'transfer_receive', "Received and confirmed stock transfer {$transfer->transfer_no}");
             return back()->with('success', "Stock transfer {$transfer->transfer_no} completed (Stock added to destination).");
         } catch (\Exception $e) {
@@ -832,6 +847,7 @@ class InventoryController extends Controller
             'items.*.transfer_item_id' => 'required|exists:stock_transfer_items,id',
             'items.*.received_qty' => 'required|numeric|min:0',
             'items.*.damaged_qty' => 'nullable|numeric|min:0',
+            'items.*.shortage_qty' => 'nullable|numeric|min:0',
             'items.*.discrepancy_type' => 'nullable|string|in:shortage,damaged_goods,wrong_item,wrong_batch,quality_rejection,excess_quantity,other',
             'items.*.discrepancy_reason' => 'nullable|string',
             'items.*.remarks' => 'nullable|string',
@@ -1040,13 +1056,25 @@ class InventoryController extends Controller
 
         $data = $request->validate([
             'reason' => 'required|string|min:3',
+            'physical_disposition' => 'nullable|string|in:confirmed_found_at_source,confirmed_found_at_destination,carrier_reimbursed,receipt_count_corrected,authorized_requirement_cancelled',
+            'reconciled_qty' => 'nullable|numeric|min:0.001',
         ]);
 
-        $inventoryService = new InventoryService();
-        $inventoryService->cancelOutstandingDiscrepancy($discrepancy, auth()->id() ?? 1, $data['reason']);
+        try {
+            $inventoryService = new InventoryService();
+            $inventoryService->cancelOutstandingDiscrepancy(
+                $discrepancy,
+                auth()->id() ?? 1,
+                $data['reason'],
+                $data['physical_disposition'] ?? 'receipt_count_corrected',
+                isset($data['reconciled_qty']) ? (float)$data['reconciled_qty'] : null
+            );
 
-        AuditLog::log('inventory', 'discrepancy_cancel', "Cancelled outstanding requirement for discrepancy #{$discrepancy->id}");
-        return back()->with('info', "Discrepancy #{$discrepancy->id} outstanding requirement cancelled.");
+            AuditLog::log('inventory', 'discrepancy_cancel', "Reconciled & cancelled discrepancy #{$discrepancy->id} (Disposition: " . ($data['physical_disposition'] ?? 'receipt_count_corrected') . ")");
+            return back()->with('info', "Discrepancy #{$discrepancy->id} reconciled and cancelled successfully.");
+        } catch (\Exception $e) {
+            return back()->withErrors(['error' => $e->getMessage()]);
+        }
     }
 
     // ==================== STOCK CONFIGURATION ====================

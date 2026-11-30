@@ -114,9 +114,10 @@ class InternalStockMovementAndDepartmentInventoryTest extends TestCase
                 'name' => 'Raw Red Chilli Powder Grade A',
                 'unit_id' => $unit->id,
                 'status' => 'active',
-                'cost_price' => 150.00,
+                'normal_price' => 150.00,
             ]
         );
+        $this->testItem->update(['normal_price' => 150.00]);
 
         // Seed stock batch in main warehouse (500 KG available)
         $this->testBatch = StockBatch::updateOrCreate(
@@ -642,12 +643,24 @@ class InternalStockMovementAndDepartmentInventoryTest extends TestCase
             ['name' => 'Reporter Two', 'password' => bcrypt('pass'), 'company_id' => $this->company->id, 'role_id' => $this->adminUser->role_id, 'is_active' => true]
         );
 
+        $quarantineBatch = StockBatch::create([
+            'company_id' => $this->company->id,
+            'branch_id' => $this->branch->id,
+            'godown_id' => $this->productionStore->id,
+            'item_id' => $this->testItem->id,
+            'batch_no' => 'BAT-CHILLI-001-QUARANTINE',
+            'quantity' => 5.000,
+            'cost_price' => 150.00,
+            'status' => 'quarantined',
+        ]);
+
         $discrepancy = StockDiscrepancy::create([
             'company_id' => $this->company->id,
             'branch_id' => $this->branch->id,
             'stock_transfer_id' => $transfer->id,
             'item_id' => $this->testItem->id,
             'batch_id' => $this->testBatch->id,
+            'quarantine_batch_id' => $quarantineBatch->id,
             'source_godown_id' => $this->mainWarehouse->id,
             'dest_godown_id' => $this->productionStore->id,
             'dispatched_qty' => 50.000,
@@ -970,7 +983,7 @@ class InternalStockMovementAndDepartmentInventoryTest extends TestCase
         );
 
         // Receive: Accepted = 92 kg, Damaged = 5 kg
-        // Missing (Shortage) = 100 - (92 + 5) = 3 kg automatically identified
+        // Missing (Shortage) = 3 kg explicitly reported
         $this->inventoryService->receiveTransferWithDiscrepancies(
             $transfer,
             [
@@ -978,6 +991,7 @@ class InternalStockMovementAndDepartmentInventoryTest extends TestCase
                     'transfer_item_id' => $transfer->items->first()->id,
                     'received_qty' => 92.000,
                     'damaged_qty' => 5.000,
+                    'shortage_qty' => 3.000,
                     'discrepancy_reason' => 'Water damage during road transit',
                 ],
             ],
@@ -1024,6 +1038,12 @@ class InternalStockMovementAndDepartmentInventoryTest extends TestCase
             ['name' => 'Finance Approver', 'password' => bcrypt('password'), 'company_id' => $this->company->id, 'role_id' => $this->adminUser->role_id, 'is_active' => true]
         );
 
+        $this->inventoryService->submitDiscrepancyWriteOff(
+            $damagedDisc,
+            'Damaged stock submitted for write-off',
+            $receivingUser->id
+        );
+
         $this->inventoryService->approveDiscrepancyWriteOff(
             $damagedDisc,
             $approverUser->id,
@@ -1039,6 +1059,12 @@ class InternalStockMovementAndDepartmentInventoryTest extends TestCase
         $this->assertEquals('partially_received', $transfer->status);
 
         // 5. Authorized manager approves write-off of 3 kg shortage
+        $this->inventoryService->submitDiscrepancyWriteOff(
+            $shortageDisc,
+            'Transit shortage submitted for write-off',
+            $receivingUser->id
+        );
+
         $this->inventoryService->approveDiscrepancyWriteOff(
             $shortageDisc,
             $approverUser->id,

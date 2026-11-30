@@ -1,163 +1,189 @@
-# INTERNAL STOCK MOVEMENT & DEPARTMENT-WISE INVENTORY MANAGEMENT
-## End-to-End User & Quality Assurance Manual Testing Guide
+# Common ERP – Internal Stock Movement
+## Manual Testing Guide: Department-wise Inventory, Receiving & Discrepancy Reconciliation
 
-### Prerequisites & Preparation
-
-1. **Web Server**: Ensure the application is served locally (e.g., via `php artisan serve`).
-2. **Access URL**: Navigate to `http://127.0.0.1:8000`.
-3. **User Logins**:
-   - **Administrator**: `admin@test.com` / `password` (Super Admin or Company Admin)
-   - **Warehouse Manager**: User with role `inventory-manager`
-   - **Department Supervisor**: User with role `production-head` or `operator`
+**Target Audience:** Warehouse Managers, Department Heads, Dock Receiving Officers, QA Engineers, Finance Approvers  
+**Application URL:** `http://localhost:8000`  
+**Prerequisites:** Active user session with appropriate department / warehouse permissions.
 
 ---
 
-### Step 1: Configuring Branch Stock Operating Mode
+## 1. Overview of Workflow Architecture
 
-1. In the sidebar, navigate to **Inventory** > **Stock Configuration** (Route: `/inventory/configuration`).
-2. Select your active Branch from the selector.
-3. Review the **Branch Stock Mode** options:
-   - **Centralized Warehouse Mode**: All departments consume materials directly from a single warehouse.
-   - **Multiple Stock Locations Mode**: Departments can operate independent sub-stores.
-4. Set the mode to **Multiple Stock Locations Mode**.
-5. Designate the **Central Warehouse** (e.g., *Main Raw Material Godown*).
-6. Click **Save Configuration**.
-7. **Expected Result**: A green flash message confirms *"Inventory configuration updated successfully."* The branch record in `branches` updates `stock_mode = 'multi_location'` and assigns `central_godown_id`.
+The Internal Stock Movement module provides end-to-end visibility and control over internal transfers between warehouses, processing plants, packing lines, and mobile units:
 
----
-
-### Step 2: Configuring Department Stock Locations
-
-1. On the same **Stock Configuration** screen, scroll down to the **Department Stock Locations** table.
-2. Locate the **Production Department**:
-   - Check the box **Maintains Independent Stock**.
-   - Select **Production Store / Floor Godown** as the **Assigned Stock Godown**.
-   - Select **Main Raw Material Godown** as the **Default Source Godown**.
-3. Locate the **Retail Packing Department**:
-   - Uncheck **Maintains Independent Stock** (consumes directly).
-   - Set **Default Source Godown** to **Main Raw Material Godown**.
-4. Click **Save Configuration**.
-5. **Safe Transition Test**:
-   - If you later attempt to uncheck "Maintains Independent Stock" on a department that has remaining stock in its store, the system will block the change with an error: *"Cannot disable stock-holding for department: Godown currently holds active inventory balance."*
-6. **Expected Result**: The configuration saves. Production holds independent stock; Packing operates in centralized direct-draw mode.
+```
+[ 1. Stock Request ] 
+       | (Department User creates request)
+       v
+[ 2. Request Review & Approval ] 
+       | (Warehouse Manager approves quantity)
+       v
+[ 3. Dispatch & Batch Allocation ] 
+       | (Warehouse Staff allocates batch & dispatches; Stock moves to In-Transit)
+       v
+[ 4. Receiving Dock Verification ] 
+       |---> Option A: Full Sound Receipt (Transfer Completed)
+       |---> Option B: Partial Delivery (Unreceived stays In-Transit; no false shortages)
+       |---> Option C: Damaged Goods (Quarantined Batch created; Damaged Discrepancy logged)
+       |---> Option D: Shortage Reported (Shortage Discrepancy logged; In-Transit cleared)
+       v
+[ 5. Discrepancy Investigation & Resolution ]
+       |---> Resolution 1: Separate Delivery (Incremental delivery; discrepancy remains open until 0)
+       |---> Resolution 2: Damaged Write-off (Formal submit -> Approver validates cost & stock -> Balanced JV)
+       |---> Resolution 3: Cancellation (Mandatory physical disposition -> Restores stock if found)
+```
 
 ---
 
-### Step 3: Creating an Internal Material Requisition
+## 2. Test Case 1: Multiple Partial Receipts (Scenario A)
 
-1. In the sidebar, navigate to **Inventory** > **Stock Requisitions** (Route: `/inventory/requests`).
-2. Click the **+ New Requisition** button in the top right.
-3. On the creation form:
-   - **Requesting Department**: Select *Production Department*.
-   - **Source Warehouse**: Select *Main Raw Material Godown*.
-   - **Destination Sub-Store**: Automatically defaults to *Production Store*.
-   - **Required Date**: Select tomorrow's date.
-   - **Priority**: Select **High** or **Urgent**.
-4. Add Line Items:
-   - **Item**: *Red Chilli Whole (RAW-CHILLI-001)*.
-   - **Requested Quantity**: `100.000` KG.
-   - **Preferred Batch (Optional)**: Leave blank or select a preferred lot.
-   - **Remarks**: *"Urgent raw material required for Batch PRD-2026-001"*.
-5. Click **Submit Requisition**.
-6. **Expected Result**: The requisition is created with status **Pending Review** (`pending`). The requisition number (e.g., `REQ-20261127-1042`) is generated and listed on the requisition dashboard.
+### Objective
+Verify that receiving goods across multiple deliveries keeps unreceived stock in transit without generating artificial shortage records.
 
----
-
-### Step 4: Warehouse Review & Approval / Rejection
-
-1. Log in or switch to the **Warehouse Manager**.
-2. Navigate to **Inventory** > **Stock Requisitions** and click **View** on the newly created requisition.
-3. Inspect the requested items against the warehouse's current stock on hand.
-4. **Testing Partial Approval**:
-   - Enter `80.000` in the **Approved Quantity** field (approving 80 out of 100 KG).
-   - Click **Approve Requisition**.
-   - **Expected Result**: Status changes to **Partially Approved** (`partially_approved`). An audit log records who approved it and at what timestamp.
-5. **Testing Rejection (Alternative Scenario)**:
-   - If clicking **Reject**, a modal prompts for a mandatory rejection reason. Submitting without a reason fails validation. Submitting with *"Insufficient stock until next delivery"* updates status to **Rejected**.
+### Step-by-Step Instructions
+1. **Navigate to:** `Inventory` > `Internal Stock Transfers` > `Dispatched Transfers`.
+2. Locate a transfer with 50 KG dispatched (Status: `in_transit`).
+3. Click **Receive Goods**.
+4. In the receipt modal:
+   - Enter `Received Quantity`: `20.000`
+   - Leave `Damaged Quantity` as `0.000`
+   - Leave `Shortage Quantity` as `0.000` (or empty)
+   - Do **NOT** check `Final Delivery / Report Shortage`.
+   - Remarks: `"First delivery: 20 kg received sound"`.
+5. Click **Confirm Receipt**.
+6. **Expected Outcome:**
+   - Transfer status displays: `partially_received`.
+   - In-transit badge displays: `30.000 KG In-Transit`.
+   - Destination godown stock increases by `20.000 KG`.
+   - Navigate to `Inventory` > `Stock Discrepancies`: **Confirm zero discrepancies exist for this transfer.**
+7. Click **Receive Goods** again:
+   - Enter `Received Quantity`: `15.000`
+   - Click **Confirm Receipt**.
+   - **Expected Outcome:** In-transit balance updates to `15.000 KG`. Destination stock increases to `35.000 KG`.
+8. Click **Receive Goods** a third time:
+   - Enter `Received Quantity`: `15.000`
+   - Click **Confirm Receipt**.
+   - **Expected Outcome:** Transfer automatically updates to `completed`. In-transit balance updates to `0.000 KG`. Destination stock equals full `50.000 KG`.
 
 ---
 
-### Step 5: Dispatching Stock with Batch Selection
+## 3. Test Case 2: Partial Separate Delivery (Scenario B)
 
-1. Open the approved requisition. Click **Dispatch Goods** (Route: `/inventory/requests/{id}/dispatch`).
-2. On the Dispatch screen:
-   - **Waybill / Gate Pass Ref**: Enter `GATE-PASS-8841`.
-   - In the line item row, enter **Dispatch Quantity**: `80.000`.
-   - **Batch Selection**: Select active batch `BAT-CHILLI-001` (shows available stock: 500 KG).
-3. Click **Confirm & Dispatch Stock**.
-4. **Expected Result**:
-   - A `StockMovement` of type `OUTWARD` immediately deducts 80 KG from `BAT-CHILLI-001` in the Main Warehouse.
-   - A `StockTransfer` record (e.g., `TRF-20261127-9912`) is created in status **In Transit** (`in_transit`).
-   - The transfer item displays `dispatched_qty = 80.000`, `in_transit_qty = 80.000`, and `received_qty = 0.000`.
-   - Warehouse stock balance decreases by 80 KG, but destination stock has **NOT** yet increased.
+### Objective
+Verify that receiving separate deliveries against an existing shortage decrements the discrepancy incrementally while keeping it open until 100% reconciled.
 
----
-
-### Step 6 & 7: Physical Receipt Verification & Discrepancy Recording
-
-1. Log in as the **Receiving Supervisor** or **Production Department Head**.
-2. Navigate to **Inventory** > **Stock Transfers** and find transfer `TRF-20261127-9912`.
-3. Click **Verify & Receive Goods** (Route: `/inventory/transfers/{id}/receive`).
-4. On the Receiving screen, enter physical count verification:
-   - **Accepted Quantity (`received_qty`)**: Enter `72.000` KG.
-   - **Damaged Quantity (`damaged_qty`)**: Enter `5.000` KG.
-   - **Shortage Quantity (`shortage_qty`)**: Enter `3.000` KG.
-   - **Discrepancy Type**: Select **Damaged Goods & Shortage**.
-   - **Reason**: *"1 bag of 5 KG soaked in water during transit; 3 KG missing from container count."*
-   - **Receiver Remarks**: *"Photographs captured and sent to warehouse."*
-5. Click **Confirm Physical Receipt**.
-6. **Expected Result**:
-   - Exactly 72.000 KG is posted via `StockMovement` (INWARD) into the Production Store.
-   - The transfer status is set to **Partially Received** (`partially_received`). It is **NOT** marked completed.
-   - A `StockDiscrepancy` record is automatically created in status **Reported** (`reported`) with 8.000 KG variance.
-
----
-
-### Step 8: Discrepancy Investigation & Loss Write-Off Approval
-
-1. Navigate to **Inventory** > **Stock Discrepancies** (Route: `/inventory/discrepancies`).
-2. Click **View Details** on the reported discrepancy.
-3. **Investigate**:
-   - Enter Investigation Notes: *"Inspected damaged bag; contents moldy and unusable. Driver confirms container seal was broken."*
-   - Click **Update Investigation** (`status = 'under_investigation'`).
-4. **Submit for Write-Off**:
-   - Click **Submit for Write-Off Approval**.
-   - Enter Justification: *"5 KG wet damage + 3 KG shortage unrecoverable from transporter."*
-   - Status updates to **Pending Approval** (`pending_approval`).
-5. **Testing Separation of Duties Violation**:
-   - Attempt to click **Approve Write-Off** using the same user account that created/reported the discrepancy.
-   - **Expected Result**: System halts with an error: *"Separation of duties violation: The user who reported or requested the discrepancy write-off cannot approve it."*
-6. **Authorized Manager Approval**:
-   - Log in as **Branch Manager** or **Company Admin** (a different user).
-   - Navigate to the discrepancy and click **Approve Loss Write-Off**.
-   - Enter Approval Remarks: *"Approved write-off. Claim filed with transporter."*
-7. **Expected Result**:
-   - Discrepancy status updates to **Resolved** (`resolved`), resolution type **Loss Write-Off** (`loss_write_off`).
-   - A `StockAdjustment` record is generated.
-   - A balanced `JournalEntry` is posted:
-     - **Debit**: Inventory Loss / Damaged Goods Account.
-     - **Credit**: Stock in Hand Account.
+### Step-by-Step Instructions
+1. Receive a transfer of 50 KG:
+   - `Received Quantity`: `40.000`
+   - `Shortage Quantity`: `10.000`
+   - Discrepancy Reason: `"Truck seal intact; 10 kg missing from manifest"`.
+2. **Navigate to:** `Inventory` > `Stock Discrepancies`.
+3. Locate the new `shortage` record:
+   - Status: `reported`
+   - Original Discrepancy: `10.000 KG`
+   - Outstanding Discrepancy: `10.000 KG`
+4. Click **Resolve** > **Record Separate Delivery**:
+   - Delivered Quantity: `4.000`
+   - Remarks: `"Carrier delivered 4 kg separately"`.
+5. Click **Submit Delivery**.
+6. **Expected Outcome:**
+   - Status changes to: `under_investigation`.
+   - Outstanding Discrepancy updates to: `6.000 KG`.
+   - Resolved Quantity updates to: `4.000 KG`.
+   - Destination stock increases by `4.000 KG`.
+   - Parent transfer remains `partially_received`.
+7. **Negative Test (Over-Delivery):**
+   - Click **Record Separate Delivery**.
+   - Enter `Delivered Quantity`: `8.000` (Exceeds remaining 6 KG).
+   - Click **Submit Delivery**.
+   - **Expected Outcome:** Form error displayed: `"Delivered quantity (8) exceeds outstanding discrepancy quantity (6)."`. Stock does not change.
+8. Deliver remaining stock:
+   - Enter `3.000 KG` -> Outstanding updates to `3.000 KG` (Status remains `under_investigation`).
+   - Enter final `3.000 KG` -> Outstanding updates to `0.000 KG`.
+   - **Expected Outcome:** Status transitions to `resolved`. Resolution Type: `separate_delivery`. Parent transfer transitions to `completed`.
 
 ---
 
-### Step 9: Manufacturing Consumption Auto-Resolution
+## 4. Test Case 3: Damaged Stock Quarantine & Write-Off (Scenarios C, D & F)
 
-1. Navigate to **Manufacturing** > **Daily Operations** > **New Operation**.
-2. Select **Department**: *Production Department* (which has `maintains_stock = true`).
-3. Add raw material *Red Chilli Whole*.
-4. **Expected Result**: The system automatically pulls from the **Production Store** (`default_godown_id`) and validates against batches physically residing in that department store.
-5. Create another operation selecting the **Retail Packing Department** (which has `maintains_stock = false`).
-6. **Expected Result**: The system automatically pulls directly from the **Main Raw Material Godown** (`source_godown_id`) without requiring internal transfers.
+### Objective
+Verify quarantine stock isolation, valuation verification, segregation of duties, and general ledger journal posting.
+
+### Step-by-Step Instructions
+1. **Receive Damaged Stock:**
+   - Transfer Item: 50 KG
+   - `Received Quantity`: `45.000`
+   - `Damaged Quantity`: `5.000`
+   - Discrepancy Reason: `"Water ingress during transit"`.
+   - Click **Confirm Receipt**.
+2. **Verify Quarantine Isolation:**
+   - Navigate to `Inventory` > `Stock Batches`.
+   - Filter by Destination Godown and Status `Quarantined`.
+   - Verify that a quarantined batch of `5.000 KG` exists. Sound active batch contains `45.000 KG`.
+3. **Submit for Write-Off Approval:**
+   - Navigate to `Inventory` > `Stock Discrepancies`.
+   - Select the damaged discrepancy (Status: `reported`).
+   - Click **Actions** > **Submit for Write-Off**:
+     - Reason: `"Material inspected by QC; unfit for processing"`.
+     - Click **Submit**.
+   - **Expected Outcome:** Status updates to `pending_approval`.
+4. **Segregation of Duties Check:**
+   - While still logged in as the dock receiving officer (reporter), attempt to click **Approve Write-Off**.
+   - **Expected Outcome:** Action rejected with error: `"Separation of duties violation: The reporter/requester cannot approve their own write-off request."`
+5. **Missing Valuation Block (Scenario D Verification):**
+   - If testing an unpriced item (no batch or master cost), click **Submit for Write-Off**.
+   - **Expected Outcome:** Operation blocked with error: `"Cannot submit write-off request: Missing reliable inventory valuation. Establish an authorized cost in item master or batch before submitting."`
+6. **Authorized Manager Approval:**
+   - Log out and log in as an authorized Finance Manager / Approver.
+   - Navigate to `Inventory` > `Stock Discrepancies` > `Pending Approvals`.
+   - Click **Approve Write-Off**:
+     - Approver Remarks: `"Authorized disposal of water-damaged goods"`.
+     - Click **Confirm Approval**.
+   - **Expected Outcome:**
+     - Status updates to `resolved` (`loss_write_off`).
+     - Physical Disposition displays: `physically_disposed_and_scrapped`.
+     - Quarantined batch balance reduces to `0.000 KG`.
+7. **General Ledger Audit Verification:**
+   - Navigate to `Accounting` > `Journal Entries`.
+   - Locate the generated write-off journal voucher:
+     - Debit: `Damaged & Expired Stock Expense` (\$750.00)
+     - Credit: `Stock on Hand Asset` (\$750.00)
+     - Net Difference: `\$0.00` (Balanced).
 
 ---
 
-### Step 10: Viewing Real-Time Inventory & Movement Reports
+## 5. Test Case 4: Discrepancy Cancellation with Physical Disposition (Scenario E)
 
-Navigate through all 7 specialized reports in the sidebar to verify data fidelity:
-1. **Stock Requests Report** (`/inventory/reports/requests`): Displays full status breakdown (Pending, Approved, Rejected, Partially Dispatched).
-2. **Stock Transfers Report** (`/inventory/reports/transfers`): Shows all dispatches with source, destination, waybill, and items.
-3. **Pending Receipts Report** (`/inventory/reports/pending-receipts`): Filters in-transit transfers awaiting destination delivery count.
-4. **Stock Discrepancies Report** (`/inventory/reports/discrepancies`): Displays discrepancies categorized by type (shortage, damaged, wrong item) and financial write-off status.
-5. **In-Transit Stock Report** (`/inventory/reports/in-transit`): Real-time view of inventory currently between warehouses.
-6. **Location-Wise Stock Report** (`/inventory/reports/location-stock`): Inventory breakdown across Central Warehouse, Production Store, and other departmental godowns.
-7. **Material Consumption Report** (`/inventory/reports/consumption`): Detailed shop-floor consumption analytics by department and batch.
+### Objective
+Verify that cancelling an outstanding shortage requires a validated physical disposition and restores inventory appropriately.
+
+### Step-by-Step Instructions
+1. Locate an open shortage discrepancy of `5.000 KG`.
+2. Click **Resolve** > **Cancel Discrepancy**.
+3. In the cancellation dialog:
+   - Select `Physical Disposition`: `confirmed_found_at_destination`
+   - Enter Remarks: `"Misplaced pallet found in holding area; count corrected"`.
+   - Click **Confirm Cancellation**.
+4. **Expected Outcome:**
+   - Discrepancy status updates to `resolved` (`cancel_outstanding`).
+   - Physical Disposition displays: `confirmed_found_at_destination`.
+   - Destination godown stock increases by `5.000 KG`.
+   - Approval audit trail records the user ID, timestamp, and disposition reason.
+   - Parent transfer status transitions to `completed`.
+
+---
+
+## 6. Manual Testing Sign-Off Checklist
+
+| Verification Item | Pass / Fail | Notes |
+|-------------------|:-----------:|-------|
+| Split receipts keep unreceived goods in transit | [ ] PASS | Verified: In-transit quantity decrements accurately |
+| Zero false shortages on partial receipts | [ ] PASS | Verified: Discrepancies created only upon explicit declaration |
+| Separate deliveries update outstanding balance | [ ] PASS | Verified: Status stays open until 0 KG |
+| Over-delivery rejected | [ ] PASS | Verified: Quantity guard prevents exceeding shortage |
+| Quarantine batch balance validated | [ ] PASS | Verified: Silent reduction to zero strictly blocked |
+| Missing cost prices block write-off | [ ] PASS | Verified: No arbitrary fallbacks permitted |
+| Segregation of duties enforced | [ ] PASS | Verified: Reporters & dispatchers cannot approve |
+| Double-entry journals balance to zero | [ ] PASS | Verified: Debit = Credit = \$750.00 |
+| Cancellations record physical disposition | [ ] PASS | Verified: Restores stock when found at destination |
+| Audit trails protected from cascade deletion | [ ] PASS | Verified: MariaDB enforces ON DELETE RESTRICT |

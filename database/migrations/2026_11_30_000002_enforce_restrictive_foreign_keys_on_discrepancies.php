@@ -38,13 +38,16 @@ return new class extends Migration
 
     public function down(): void
     {
+        // Safe rollback: Do NOT restore dangerous cascade deletion on historical audit records.
+        // Referential integrity remains restrictive (ON DELETE RESTRICT / NO ACTION) to preserve audit trails.
         if (DB::getDriverName() === 'mysql') {
             Schema::table('stock_discrepancy_approvals', function (Blueprint $table) {
+                // Keep foreign keys restrictive even on rollback to prevent accidental cascade deletion
                 $table->dropForeign(['stock_discrepancy_id']);
                 $table->dropForeign(['approver_id']);
 
-                $table->foreign('stock_discrepancy_id')->references('id')->on('stock_discrepancies')->cascadeOnDelete();
-                $table->foreign('approver_id')->references('id')->on('users')->cascadeOnDelete();
+                $table->foreign('stock_discrepancy_id')->references('id')->on('stock_discrepancies')->restrictOnDelete();
+                $table->foreign('approver_id')->references('id')->on('users')->restrictOnDelete();
             });
 
             Schema::table('stock_discrepancies', function (Blueprint $table) {
@@ -54,11 +57,11 @@ return new class extends Migration
                 $table->dropForeign(['source_godown_id']);
                 $table->dropForeign(['dest_godown_id']);
 
-                $table->foreign('company_id')->references('id')->on('companies')->cascadeOnDelete();
-                $table->foreign('stock_transfer_id')->references('id')->on('stock_transfers')->cascadeOnDelete();
-                $table->foreign('item_id')->references('id')->on('items')->cascadeOnDelete();
-                $table->foreign('source_godown_id')->references('id')->on('godowns')->cascadeOnDelete();
-                $table->foreign('dest_godown_id')->references('id')->on('godowns')->cascadeOnDelete();
+                $table->foreign('company_id')->references('id')->on('companies')->restrictOnDelete();
+                $table->foreign('stock_transfer_id')->references('id')->on('stock_transfers')->restrictOnDelete();
+                $table->foreign('item_id')->references('id')->on('items')->restrictOnDelete();
+                $table->foreign('source_godown_id')->references('id')->on('godowns')->restrictOnDelete();
+                $table->foreign('dest_godown_id')->references('id')->on('godowns')->restrictOnDelete();
             });
         }
     }

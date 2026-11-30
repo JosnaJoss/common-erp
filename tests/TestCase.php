@@ -21,5 +21,12 @@ abstract class TestCase extends BaseTestCase
                 "Tests must connect to an isolated test database (e.g. 'common_erp_testing'). Current DB: {$activeDb}. Aborting."
             );
         }
+
+        if ($activeDb !== 'common_erp_testing' && env('ALLOW_TESTS_ON_DEV_DB') !== 'true') {
+            throw new \RuntimeException(
+                "CRITICAL DATABASE SAFETY VIOLATION: Automated tests must run exclusively on 'common_erp_testing'. " .
+                "Current database connection is '{$activeDb}'. Aborting."
+            );
+        }
     }
 }
