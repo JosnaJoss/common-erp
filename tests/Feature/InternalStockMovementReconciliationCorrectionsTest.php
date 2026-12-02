@@ -60,11 +60,15 @@ class InternalStockMovementReconciliationCorrectionsTest extends TestCase
         $this->branch = Branch::where('company_id', $this->company->id)->first() ?? Branch::first();
         $this->adminUser = User::where('email', 'admin@erp.com')->first() ?? User::first();
 
-        // Non-superadmin role for operational separation of duties
+        // Non-superadmin role for operational separation of duties (operational transfer & discrepancy permissions ONLY, no write-off approval)
         $staffRole = \App\Models\Role::firstOrCreate(
             ['slug' => 'warehouse-staff', 'company_id' => $this->company->id],
             ['name' => 'Warehouse Staff', 'is_system' => false]
         );
+        $opPermIds = \App\Models\Permission::whereIn('screen', ['transfers', 'discrepancies', 'requests'])
+            ->whereIn('action', ['view', 'add', 'edit'])
+            ->pluck('id');
+        $staffRole->permissions()->syncWithoutDetaching($opPermIds);
 
         // Specific distinct test users for separation of duties
         $this->dispatcherUser = User::firstOrCreate(
@@ -450,7 +454,7 @@ class InternalStockMovementReconciliationCorrectionsTest extends TestCase
         // Restore quarantine batch to 5.000 KG
         $quarantineBatch->update(['quantity' => 5.000]);
 
-        // 3. Authorized manager approves valid write-off of 5 kg
+        // 3. Authorized manager approves financial write-off of 5 kg (does NOT confirm physical disposal yet)
         $this->inventoryService->approveDiscrepancyWriteOff(
             $damagedDisc,
             $this->financeApprover->id,
@@ -461,12 +465,33 @@ class InternalStockMovementReconciliationCorrectionsTest extends TestCase
         $quarantineBatch->refresh();
         $transfer->refresh();
 
-        $this->assertEquals('resolved', $damagedDisc->status);
+        $this->assertEquals('pending_physical_disposal', $damagedDisc->status);
         $this->assertEquals('loss_write_off', $damagedDisc->resolution_type);
-        $this->assertEquals('physically_disposed_and_scrapped', $damagedDisc->physical_disposition);
-        $this->assertEquals(0.000, (float)$quarantineBatch->quantity, 'Quarantine batch must be reduced to exactly 0.000');
+        $this->assertEquals('pending_physical_disposal', $damagedDisc->physical_disposition);
+        $this->assertEquals(5.000, (float)$quarantineBatch->quantity, 'Physical quarantine balance stays 5.000 until explicit physical disposal');
+        $this->assertEquals(0.00, (float)$quarantineBatch->cost_price, 'Carrying cost written down to 0.00 upon financial approval');
+        $this->assertEquals('partially_received', $transfer->status, 'Transfer remains open until physical disposal is confirmed');
 
-        // All 50 kg accounted (45 received + 5 written off) -> Transfer completed
+        // 4. Separate explicit physical disposal confirmation step
+        $this->inventoryService->confirmPhysicalDisposal(
+            $damagedDisc,
+            5.000,
+            'scrapped',
+            $this->financeApprover->id,
+            'Physically scrapped wet chili bags at disposal yard',
+            'DISP-CERT-SCEN-C'
+        );
+
+        $damagedDisc->refresh();
+        $quarantineBatch->refresh();
+        $transfer->refresh();
+
+        $this->assertEquals('resolved', $damagedDisc->status);
+        $this->assertEquals('physically_disposed_and_scrapped', $damagedDisc->physical_disposition);
+        $this->assertEquals(5.000, (float)$damagedDisc->disposed_qty);
+        $this->assertEquals(0.000, (float)$quarantineBatch->quantity, 'Quarantine batch must be reduced to exactly 0.000 after physical disposal');
+
+        // All 50 kg accounted (45 received + 5 written off & physically disposed) -> Transfer completed
         $this->assertEquals('completed', $transfer->status);
 
         // Verify StockAdjustment created and linked to discrepancy

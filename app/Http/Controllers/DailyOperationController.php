@@ -376,6 +376,7 @@ class DailyOperationController extends Controller
 
         $batches = StockBatch::where('godown_id', $godownId)
             ->where('item_id', $itemId)
+            ->where('status', 'active')
             ->where('quantity', '>', 0)
             ->get(['id', 'batch_no', 'quantity', 'cost_price']);
 

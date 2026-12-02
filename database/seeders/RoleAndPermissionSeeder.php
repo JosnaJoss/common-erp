@@ -61,7 +61,7 @@ class RoleAndPermissionSeeder extends Seeder
             'staff_hr' => ['staff', 'attendance', 'leaves', 'shifts', 'holidays', 'targets', 'incentives', 'allowances', 'overtime', 'payroll'],
             'suppliers' => ['suppliers', 'supplier_accounts'],
             'customers' => ['customers', 'customer_accounts'],
-            'inventory' => ['stock_overview', 'inward', 'outward', 'transfers', 'adjustments', 'requests', 'batches', 'alerts'],
+            'inventory' => ['stock_overview', 'inward', 'outward', 'transfers', 'adjustments', 'requests', 'batches', 'alerts', 'branch_stock_config', 'discrepancies'],
             'purchase' => ['purchase_requests', 'purchase_orders', 'grn', 'quality_checks', 'purchase_entries', 'purchase_returns', 'supplier_payments'],
             'sales' => ['sales_orders', 'sales_invoices', 'deliveries', 'sales_returns', 'collections'],
             'accounts' => ['chart_of_accounts', 'ledgers', 'journal_entries', 'payments', 'receipts', 'contra', 'financial_years'],

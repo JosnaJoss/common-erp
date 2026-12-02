@@ -17,6 +17,9 @@
                 @case('pending_approval')
                     <span class="badge bg-primary">Pending Write-off Approval</span>
                     @break
+                @case('pending_physical_disposal')
+                    <span class="badge bg-dark">Pending Physical Disposal</span>
+                    @break
                 @case('resolved')
                     <span class="badge bg-success">Resolved ({{ ucwords(str_replace('_', ' ', $discrepancy->resolution_type ?? '')) }})</span>
                     @break
@@ -142,7 +145,42 @@
                     <h6 class="fw-bold text-danger"><i class="bi bi-file-earmark-x me-1"></i> Financial Loss Write-Off Workflow</h6>
                     <p class="small text-muted mb-2">If goods are confirmed destroyed or stolen, submit a write-off. An authorized manager will review and approve with automatic double-entry journal posting.</p>
                     
-                    @if($discrepancy->status === 'pending_approval')
+                    @if($discrepancy->status === 'pending_physical_disposal')
+                        <div class="alert alert-info py-2 small mb-2">
+                            <i class="bi bi-box-seam me-1"></i> <strong>Financial Write-Off Approved:</strong> Physical disposal confirmation is required before closing this discrepancy.
+                            <div>Disposed: <strong>{{ number_format($discrepancy->disposed_qty ?? 0, 3) }}</strong> / {{ number_format($discrepancy->original_discrepancy_qty ?? $discrepancy->discrepancy_qty, 3) }}</div>
+                        </div>
+                        <form method="POST" action="{{ route('inventory.discrepancies.physical_disposal', $discrepancy->id) }}">
+                            @csrf
+                            <div class="row g-2 mb-2">
+                                <div class="col-md-6">
+                                    <label class="form-label small mb-1">Disposal Qty <span class="text-danger">*</span></label>
+                                    <input type="number" step="0.001" min="0.001" max="{{ $discrepancy->discrepancy_qty }}" name="disposal_qty" class="form-control form-control-sm" value="{{ $discrepancy->discrepancy_qty }}" required>
+                                </div>
+                                <div class="col-md-6">
+                                    <label class="form-label small mb-1">Disposal Type <span class="text-danger">*</span></label>
+                                    <select name="disposal_type" class="form-select form-select-sm" required>
+                                        <option value="">Select method...</option>
+                                        <option value="scrapped">Scrapped</option>
+                                        <option value="destroyed">Destroyed</option>
+                                        <option value="incinerated">Incinerated</option>
+                                        <option value="salvaged">Salvaged</option>
+                                        <option value="landfill_disposal">Landfill Disposal</option>
+                                        <option value="returned_to_vendor">Returned to Vendor</option>
+                                    </select>
+                                </div>
+                            </div>
+                            <div class="mb-2">
+                                <input type="text" name="disposal_evidence_ref" class="form-control form-control-sm" placeholder="Evidence / Certificate Ref (optional)">
+                            </div>
+                            <div class="mb-2">
+                                <textarea name="disposal_remarks" class="form-control form-control-sm" rows="2" required placeholder="Physical disposal remarks and confirmation details..."></textarea>
+                            </div>
+                            <button type="submit" class="btn btn-sm btn-dark">
+                                <i class="bi bi-check2-all me-1"></i> Confirm Physical Disposal
+                            </button>
+                        </form>
+                    @elseif($discrepancy->status === 'pending_approval')
                         <div class="alert alert-warning py-2 small mb-2">
                             <i class="bi bi-hourglass-split me-1"></i> <strong>Pending Approval:</strong> Waiting for review by authorized supervisor/manager.
                         </div>
@@ -278,7 +316,18 @@
                     <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
                 </div>
                 <div class="modal-body">
-                    <p class="text-muted small">Close this discrepancy by cancelling the outstanding requirement. No further stock movement will take place.</p>
+                    <p class="text-muted small">Close this discrepancy by reconciling the outstanding requirement with an explicit physical disposition.</p>
+                    <div class="mb-3">
+                        <label class="form-label">Physical Disposition <span class="text-danger">*</span></label>
+                        <select name="physical_disposition" class="form-select" required>
+                            <option value="">-- Select Explicit Physical Disposition --</option>
+                            <option value="confirmed_found_at_source">Confirmed Found at Source Warehouse</option>
+                            <option value="confirmed_found_at_destination">Confirmed Found at Destination Store</option>
+                            <option value="carrier_reimbursed">Carrier Reimbursed / Claim Settled</option>
+                            <option value="receipt_count_corrected">Receipt Count Corrected After Re-Audit</option>
+                            <option value="authorized_requirement_cancelled">Authorized Requirement Cancelled</option>
+                        </select>
+                    </div>
                     <div class="mb-3">
                         <label class="form-label">Cancellation Reason <span class="text-danger">*</span></label>
                         <textarea name="reason" class="form-control" rows="2" required placeholder="e.g. Production order scale reduced"></textarea>

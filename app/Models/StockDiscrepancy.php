@@ -36,9 +36,18 @@ class StockDiscrepancy extends Model
         'resolution_type',
         'resolution_notes',
         'physical_disposition',
+        'disposal_type',
+        'disposed_qty',
+        'disposed_by',
+        'disposed_at',
+        'disposal_remarks',
+        'disposal_evidence_ref',
+        'resolution_notes',
         'resolved_by',
         'resolved_at',
         'stock_adjustment_id',
+        'financial_approved_by',
+        'financial_approved_at',
         'created_by',
     ];
 
@@ -48,7 +57,10 @@ class StockDiscrepancy extends Model
         'discrepancy_qty' => 'decimal:3',
         'original_discrepancy_qty' => 'decimal:3',
         'resolved_qty' => 'decimal:3',
+        'disposed_qty' => 'decimal:3',
         'investigated_at' => 'datetime',
+        'financial_approved_at' => 'datetime',
+        'disposed_at' => 'datetime',
         'resolved_at' => 'datetime',
     ];
 
@@ -120,6 +132,16 @@ class StockDiscrepancy extends Model
     public function stockAdjustment()
     {
         return $this->belongsTo(StockAdjustment::class, 'stock_adjustment_id');
+    }
+
+    public function financialApprover()
+    {
+        return $this->belongsTo(User::class, 'financial_approved_by');
+    }
+
+    public function disposer()
+    {
+        return $this->belongsTo(User::class, 'disposed_by');
     }
 
     public function approvals()

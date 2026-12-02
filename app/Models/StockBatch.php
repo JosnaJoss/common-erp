@@ -37,5 +37,39 @@ class StockBatch extends Model
     {
         return $this->belongsTo(Item::class);
     }
+
+    public function receiptItems()
+    {
+        return $this->hasMany(StockTransferReceiptItem::class, 'batch_id');
+    }
+
+    public function transferItems()
+    {
+        return $this->hasMany(StockTransferItem::class, 'batch_id');
+    }
+
+    public function discrepancies()
+    {
+        return $this->hasMany(StockDiscrepancy::class, 'batch_id');
+    }
+
+    public function quarantineDiscrepancies()
+    {
+        return $this->hasMany(StockDiscrepancy::class, 'quarantine_batch_id');
+    }
+
+    protected static function booted()
+    {
+        static::deleting(function ($batch) {
+            if (
+                $batch->receiptItems()->exists() ||
+                $batch->transferItems()->exists() ||
+                $batch->discrepancies()->exists() ||
+                $batch->quarantineDiscrepancies()->exists()
+            ) {
+                throw new \Exception("Cannot delete Stock Batch #{$batch->batch_no} because historical transfer, receipt, or discrepancy audit records reference it.");
+            }
+        });
+    }
 }
 

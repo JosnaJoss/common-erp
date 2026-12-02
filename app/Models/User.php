@@ -103,6 +103,60 @@ class User extends Authenticatable
             ->exists();
     }
 
+    public function hasAnyPermission(string $screenOrModule, array $actions): bool
+    {
+        foreach ($actions as $action) {
+            if ($this->hasPermission($screenOrModule, $action)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public function hasBranchAuthority(int $companyId, ?int $branchId): bool
+    {
+        if ($this->isSuperAdmin() || $branchId === null) {
+            return true;
+        }
+
+        $allowedBranches = \Illuminate\Support\Facades\DB::table('user_company_branches')
+            ->where('user_id', $this->id)
+            ->where('company_id', $companyId)
+            ->whereNotNull('branch_id')
+            ->pluck('branch_id')
+            ->map(fn ($id) => (int) $id)
+            ->all();
+
+        if ($this->branch_id !== null) {
+            $allowedBranches[] = (int) $this->branch_id;
+        }
+
+        $allowedBranches = array_values(array_unique($allowedBranches));
+
+        if (empty($allowedBranches)) {
+            return true;
+        }
+
+        return in_array((int) $branchId, $allowedBranches, true);
+    }
+
+    public function hasDepartmentAuthority(?int $departmentId): bool
+    {
+        if ($this->isSuperAdmin() || $departmentId === null) {
+            return true;
+        }
+
+        if ($this->hasRole('company-admin') || $this->hasRole('inventory-manager')) {
+            return true;
+        }
+
+        if ($this->staff && $this->staff->department_id !== null) {
+            return (int) $this->staff->department_id === (int) $departmentId;
+        }
+
+        return true;
+    }
+
     protected static function booted()
     {
         static::deleting(function ($user) {

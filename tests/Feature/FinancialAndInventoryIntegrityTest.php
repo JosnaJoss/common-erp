@@ -48,10 +48,14 @@ class FinancialAndInventoryIntegrityTest extends TestCase
             'currency' => 'INR',
         ]);
 
+        $superAdminRole = \App\Models\Role::where('slug', 'super-admin')->first();
         $this->adminUser = User::firstOrCreate(
             ['email' => 'admin@commonerp.test'],
-            ['name' => 'Super Administrator', 'password' => bcrypt('password'), 'company_id' => $this->companyA->id]
+            ['name' => 'Super Administrator', 'password' => bcrypt('password'), 'company_id' => $this->companyA->id, 'role_id' => $superAdminRole?->id]
         );
+        if (!$this->adminUser->role_id && $superAdminRole) {
+            $this->adminUser->update(['role_id' => $superAdminRole->id]);
+        }
 
         $this->branchA = Branch::firstOrCreate(
             ['company_id' => $this->companyA->id, 'code' => 'HQ-01'],

@@ -39,4 +39,11 @@ class StockTransferReceiptItem extends Model
     {
         return $this->belongsTo(StockBatch::class, 'batch_id');
     }
+
+    protected static function booted()
+    {
+        static::deleting(function ($item) {
+            throw new \Exception("Cannot delete Stock Transfer Receipt Item #{$item->id} because historical receipt line traceability must be preserved.");
+        });
+    }
 }

@@ -12,6 +12,7 @@ class StockTransfer extends Model
     protected $fillable = [
         'company_id',
         'stock_request_id',
+        'resolves_discrepancy_id',
         'transfer_no',
         'dispatch_reference',
         'transfer_date',
@@ -85,6 +86,11 @@ class StockTransfer extends Model
         return $this->hasMany(StockTransferItem::class);
     }
 
+    public function resolvesDiscrepancy()
+    {
+        return $this->belongsTo(StockDiscrepancy::class, 'resolves_discrepancy_id');
+    }
+
     public function receipts()
     {
         return $this->hasMany(StockTransferReceipt::class, 'stock_transfer_id');
@@ -95,6 +101,9 @@ class StockTransfer extends Model
         static::deleting(function ($transfer) {
             if ($transfer->discrepancies()->exists()) {
                 throw new \Exception("Cannot delete Stock Transfer #{$transfer->transfer_no} because historical discrepancy audit records exist.");
+            }
+            if ($transfer->receipts()->exists()) {
+                throw new \Exception("Cannot delete Stock Transfer #{$transfer->transfer_no} because historical receipt audit records exist.");
             }
         });
     }

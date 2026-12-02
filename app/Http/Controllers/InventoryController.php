@@ -29,6 +29,58 @@ use Illuminate\Validation\Rule;
 
 class InventoryController extends Controller
 {
+    protected function requireAuthorizedUser(
+        int $companyId,
+        string $primaryScreen,
+        array $allowedActions,
+        ?int $branchId = null,
+        ?int $departmentId = null,
+        array $alternateScreens = []
+    ): \App\Models\User {
+        $user = auth()->user();
+        if (!$user || !$user->is_active) {
+            abort(403, 'Unauthorized: Active authenticated user required.');
+        }
+
+        if ($user->isSuperAdmin()) {
+            return $user;
+        }
+
+        $belongsToCompany = ((int)$user->company_id === $companyId) ||
+            DB::table('user_company_branches')
+                ->where('user_id', $user->id)
+                ->where('company_id', $companyId)
+                ->exists();
+
+        if (!$belongsToCompany) {
+            abort(403, 'Unauthorized: User does not belong to the active company.');
+        }
+
+        $hasPerm = $user->hasAnyPermission($primaryScreen, $allowedActions);
+        if (!$hasPerm) {
+            foreach ($alternateScreens as $altScreen) {
+                if ($user->hasAnyPermission($altScreen, $allowedActions)) {
+                    $hasPerm = true;
+                    break;
+                }
+            }
+        }
+
+        if (!$hasPerm) {
+            abort(403, "Unauthorized: You do not have permission for {$primaryScreen}.");
+        }
+
+        if ($branchId !== null && !$user->hasBranchAuthority($companyId, $branchId)) {
+            abort(403, "Unauthorized: You do not have authority over the target branch/stock location.");
+        }
+
+        if ($departmentId !== null && !$user->hasDepartmentAuthority($departmentId)) {
+            abort(403, "Unauthorized: You do not have authority over the target department stock location.");
+        }
+
+        return $user;
+    }
+
     public function overview(Request $request)
     {
         $companyId = CompanyContextService::getActiveCompanyId();
@@ -102,9 +154,12 @@ class InventoryController extends Controller
             'remarks' => 'nullable|string',
         ]);
 
+        $godown = Godown::where('company_id', $companyId)->findOrFail($data['godown_id']);
+        $this->requireAuthorizedUser($companyId, 'inward', ['add', 'edit', 'approve', 'all'], $godown->branch_id, $godown->department_id);
+
         $inventoryService = new InventoryService();
         $movement = $inventoryService->recordInward(
-            $companyId, null, $data['godown_id'], $data['item_id'],
+            $companyId, $godown->branch_id, $data['godown_id'], $data['item_id'],
             $data['quantity'], $data['unit_cost'], $data['batch_no'] ?? 'DEFAULT',
             $data['expiry_date'] ?? null, $data['reference_type'], null,
             $data['reference_no'] ?? null, $data['remarks'] ?? null
@@ -142,10 +197,13 @@ class InventoryController extends Controller
             'remarks' => 'nullable|string',
         ]);
 
+        $godown = Godown::where('company_id', $companyId)->findOrFail($data['godown_id']);
+        $this->requireAuthorizedUser($companyId, 'outward', ['add', 'edit', 'approve', 'all'], $godown->branch_id, $godown->department_id);
+
         try {
             $inventoryService = new InventoryService();
             $inventoryService->recordOutward(
-                $companyId, null, $data['godown_id'], $data['item_id'],
+                $companyId, $godown->branch_id, $data['godown_id'], $data['item_id'],
                 $data['quantity'], $data['batch_no'] ?? 'DEFAULT',
                 $data['reference_type'], null, $data['reference_no'] ?? null,
                 $data['remarks'] ?? null
@@ -195,60 +253,62 @@ class InventoryController extends Controller
             'remarks' => 'nullable|string',
         ]);
 
-        $batchNo = $data['batch_no'] ?? 'DEFAULT';
+        $sourceGodown = Godown::where('company_id', $companyId)->findOrFail($data['source_godown_id']);
+        $destGodown = Godown::where('company_id', $companyId)->findOrFail($data['dest_godown_id']);
+        $user = $this->requireAuthorizedUser($companyId, 'transfers', ['add', 'edit', 'approve', 'all'], $sourceGodown->branch_id);
+
+        $batchNo = trim((string)($data['batch_no'] ?? '')) !== '' ? trim((string)$data['batch_no']) : 'DEFAULT';
         $transferNo = 'TRF-' . date('Ymd') . '-' . rand(1000, 9999);
+        $transferMode = $request->input('mode', 'pending'); // Default to staged dispatch/receipt; 'completed' restricted to super-admin
+
+        if ($transferMode === 'completed' && !$user->isSuperAdmin()) {
+            abort(403, 'Separation of duties violation: Direct completed transfers cannot bypass dispatch and independent receipt verification.');
+        }
 
         try {
-            $transferMode = $request->input('mode', 'completed'); // 'completed' or 'pending'
 
-            if ($transferMode === 'pending') {
-                $transfer = StockTransfer::create([
+            $batch = StockBatch::where('godown_id', $sourceGodown->id)
+                ->where('item_id', $data['item_id'])
+                ->where('batch_no', $batchNo)
+                ->first();
+
+            if ($batch && $batch->status === 'quarantined') {
+                return back()->withInput()->withErrors(['quantity' => "Quarantine control: Cannot transfer quarantined Batch '{$batchNo}'."]);
+            }
+
+            $transfer = DB::transaction(function () use ($companyId, $sourceGodown, $destGodown, $data, $transferNo, $user, $batch) {
+                $t = StockTransfer::create([
                     'company_id' => $companyId,
                     'transfer_no' => $transferNo,
                     'transfer_date' => $data['transfer_date'],
-                    'source_godown_id' => $data['source_godown_id'],
-                    'dest_godown_id' => $data['dest_godown_id'],
+                    'source_branch_id' => $sourceGodown->branch_id,
+                    'source_godown_id' => $sourceGodown->id,
+                    'dest_branch_id' => $destGodown->branch_id,
+                    'dest_godown_id' => $destGodown->id,
                     'status' => 'pending',
                     'remarks' => $data['remarks'] ?? null,
-                    'created_by' => auth()->id(),
+                    'created_by' => $user->id,
                 ]);
 
                 StockTransferItem::create([
-                    'stock_transfer_id' => $transfer->id,
+                    'stock_transfer_id' => $t->id,
                     'item_id' => $data['item_id'],
+                    'batch_id' => $batch?->id,
                     'quantity' => $data['quantity'],
                 ]);
 
+                return $t;
+            });
+
+            if ($transferMode === 'pending') {
                 AuditLog::log('inventory', 'transfer_create', "Initiated pending transfer {$transferNo}");
                 return back()->with('success', "Stock transfer {$transferNo} initiated (Pending Dispatch).");
             }
 
+            // Routed through unified dispatch -> discrepancy-aware receive pipeline (never bypassing receipt audit)
             $inventoryService = new InventoryService();
-            $inventoryService->transferStock(
-                $companyId, $data['source_godown_id'], $data['dest_godown_id'],
-                $data['item_id'], $data['quantity'], $batchNo, $transferNo
-            );
-
-            $transfer = StockTransfer::create([
-                'company_id' => $companyId,
-                'transfer_no' => $transferNo,
-                'transfer_date' => $data['transfer_date'],
-                'source_godown_id' => $data['source_godown_id'],
-                'dest_godown_id' => $data['dest_godown_id'],
-                'status' => 'completed',
-                'dispatched_by' => auth()->id(),
-                'dispatched_at' => now(),
-                'received_by' => auth()->id(),
-                'received_at' => now(),
-                'remarks' => $data['remarks'] ?? null,
-                'created_by' => auth()->id(),
-            ]);
-
-            StockTransferItem::create([
-                'stock_transfer_id' => $transfer->id,
-                'item_id' => $data['item_id'],
-                'quantity' => $data['quantity'],
-            ]);
+            $inventoryService->dispatchTransfer($transfer, $user->id);
+            $inventoryService->receiveTransfer($transfer->fresh(), $user->id);
 
             AuditLog::log('inventory', 'transfer', "Transferred {$data['quantity']} units from Godown #{$data['source_godown_id']} to Godown #{$data['dest_godown_id']}");
             return back()->with('success', "Stock transfer {$transferNo} completed successfully.");
@@ -264,9 +324,11 @@ class InventoryController extends Controller
             abort(403, 'Unauthorized access to cross-company stock transfer.');
         }
 
+        $user = $this->requireAuthorizedUser($companyId, 'transfers', ['add', 'edit', 'approve', 'all'], $transfer->source_branch_id);
+
         try {
             $inventoryService = new InventoryService();
-            $inventoryService->dispatchTransfer($transfer, auth()->id() ?? 1);
+            $inventoryService->dispatchTransfer($transfer, $user->id);
             AuditLog::log('inventory', 'transfer_dispatch', "Dispatched stock transfer {$transfer->transfer_no}");
             return back()->with('success', "Stock transfer {$transfer->transfer_no} marked In-Transit (Stock deducted from source).");
         } catch (\Exception $e) {
@@ -281,24 +343,30 @@ class InventoryController extends Controller
             abort(403, 'Unauthorized access to cross-company stock transfer.');
         }
 
+        $destGodown = $transfer->destGodown;
+        $user = $this->requireAuthorizedUser(
+            $companyId,
+            'transfers',
+            ['add', 'edit', 'approve', 'all'],
+            $transfer->dest_branch_id ?? $destGodown?->branch_id,
+            $destGodown?->department_id,
+            ['discrepancies']
+        );
+
         // Separation of duties check
-        $userId = auth()->id() ?? 1;
-        if ($transfer->dispatched_by && $transfer->dispatched_by === $userId) {
-            $user = auth()->user();
-            if ($user && !$user->isSuperAdmin()) {
-                return back()->withErrors(['error' => 'Separation of duties violation: The dispatcher cannot confirm receipt on behalf of the receiving department.']);
-            }
+        if ($transfer->dispatched_by && (int)$transfer->dispatched_by === $user->id && !$user->isSuperAdmin()) {
+            return back()->withErrors(['error' => 'Separation of duties violation: The dispatcher cannot confirm receipt on behalf of the receiving department.']);
         }
 
         // Check for open discrepancies
         if ($transfer->discrepancies()->whereNotIn('status', ['resolved', 'cancelled'])->exists()) {
-            return redirect()->route('inventory.transfers.receipt', $transfer)
+            return redirect()->route('inventory.transfers.receipt.create', $transfer)
                 ->withErrors(['error' => "Transfer {$transfer->transfer_no} has open discrepancies. Perform physical receipt verification."]);
         }
 
         try {
             $inventoryService = new InventoryService();
-            $inventoryService->receiveTransfer($transfer, $userId);
+            $inventoryService->receiveTransfer($transfer, $user->id);
             AuditLog::log('inventory', 'transfer_receive', "Received and confirmed stock transfer {$transfer->transfer_no}");
             return back()->with('success', "Stock transfer {$transfer->transfer_no} completed (Stock added to destination).");
         } catch (\Exception $e) {
@@ -381,7 +449,10 @@ class InventoryController extends Controller
 
             $unitCost = $batch && (float)$batch->cost_price > 0
                 ? (float)$batch->cost_price
-                : ((float)($item->cost_price ?? 0) ?: (float)($item->purchase_price ?? 0) ?: 10.0);
+                : ((float)($item->cost_price ?? 0) ?: (float)($item->purchase_price ?? 0));
+            if ($unitCost <= 0) {
+                throw new \Exception("Cannot record stock adjustment for '{$item->name}': missing verified inventory batch cost.");
+            }
 
             $inventoryService = new InventoryService();
             if ($type === 'increase') {
@@ -518,7 +589,10 @@ class InventoryController extends Controller
                     $item = Item::where('id', $row['item_id'])->where('company_id', $companyId)->firstOrFail();
                     $cost = (float)($row['unit_cost'] ?? 0);
                     if ($cost <= 0) {
-                        $cost = (float)($item->cost_price ?? 0) ?: (float)($item->purchase_price ?? 0) ?: 10.0;
+                        $cost = (float)($item->cost_price ?? 0) ?: (float)($item->purchase_price ?? 0);
+                    }
+                    if ($cost <= 0) {
+                        throw new \Exception("Valid unit cost greater than zero is required for Opening Stock of '{$item->name}'.");
                     }
 
                     $inventoryService->recordInward(
@@ -677,9 +751,11 @@ class InventoryController extends Controller
             ];
         }
 
+        $user = $this->requireAuthorizedUser($companyId, 'requests', ['add', 'edit', 'approve', 'all'], $branchId, $dept?->id);
+
         try {
             $inventoryService = new InventoryService();
-            $stockRequest = $inventoryService->createStockRequest($reqData, $reqItems, auth()->id() ?? 1);
+            $stockRequest = $inventoryService->createStockRequest($reqData, $reqItems, $user->id);
             AuditLog::log('inventory', 'request_create', "Created stock request {$stockRequest->request_no}");
             return redirect()->route('inventory.requests.show', $stockRequest)->with('success', "Stock request {$stockRequest->request_no} submitted successfully.");
         } catch (\Exception $e) {
@@ -710,6 +786,8 @@ class InventoryController extends Controller
             abort(403, 'Unauthorized company boundary access.');
         }
 
+        $user = $this->requireAuthorizedUser($companyId, 'requests', ['approve', 'all'], $stockRequest->branch_id);
+
         $data = $request->validate([
             'items' => 'required|array',
             'items.*.approved_qty' => 'required|numeric|min:0',
@@ -726,7 +804,7 @@ class InventoryController extends Controller
                 ];
             }
 
-            $inventoryService->approveStockRequest($stockRequest, $approvedLines, auth()->id() ?? 1, $data['remarks'] ?? null);
+            $inventoryService->approveStockRequest($stockRequest, $approvedLines, $user->id, $data['remarks'] ?? null);
             AuditLog::log('inventory', 'request_approve', "Reviewed stock request {$stockRequest->request_no} -> {$stockRequest->status}");
             return back()->with('success', "Stock request {$stockRequest->request_no} review recorded (Status: {$stockRequest->status}).");
         } catch (\Exception $e) {
@@ -741,13 +819,15 @@ class InventoryController extends Controller
             abort(403, 'Unauthorized company boundary access.');
         }
 
+        $user = $this->requireAuthorizedUser($companyId, 'requests', ['approve', 'all'], $stockRequest->branch_id);
+
         $data = $request->validate([
             'rejection_reason' => 'required|string|min:3',
         ]);
 
         try {
             $inventoryService = new InventoryService();
-            $inventoryService->rejectStockRequest($stockRequest, $data['rejection_reason'], auth()->id() ?? 1);
+            $inventoryService->rejectStockRequest($stockRequest, $data['rejection_reason'], $user->id);
             AuditLog::log('inventory', 'request_reject', "Rejected stock request {$stockRequest->request_no}");
             return back()->with('success', "Stock request {$stockRequest->request_no} has been rejected.");
         } catch (\Exception $e) {
@@ -764,17 +844,20 @@ class InventoryController extends Controller
             abort(403, 'Unauthorized company boundary access.');
         }
 
+        $this->requireAuthorizedUser($companyId, 'transfers', ['add', 'edit', 'approve', 'all'], $stockRequest->branch_id);
+
         if (!in_array($stockRequest->status, ['approved', 'partially_approved'])) {
             return back()->withErrors(['error' => "Only approved requests can be dispatched."]);
         }
 
         $stockRequest->load(['items.item.unit', 'items.preferredBatch', 'sourceGodown', 'fromGodown']);
 
-        // Load available batches in source godown for each item
+        // Load only active usable batches in source godown (never expose quarantined batches for dispatch)
         $itemBatches = [];
         foreach ($stockRequest->items as $item) {
             $batches = StockBatch::where('godown_id', $stockRequest->source_godown_id)
                 ->where('item_id', $item->item_id)
+                ->where('status', 'active')
                 ->where('quantity', '>', 0)
                 ->get();
             $itemBatches[$item->id] = $batches;
@@ -790,11 +873,16 @@ class InventoryController extends Controller
             abort(403, 'Unauthorized company boundary access.');
         }
 
+        $user = $this->requireAuthorizedUser($companyId, 'transfers', ['add', 'edit', 'approve', 'all'], $stockRequest->branch_id);
+
         $data = $request->validate([
             'dispatch_reference' => 'nullable|string|max:100',
             'remarks' => 'nullable|string',
             'items' => 'required|array|min:1',
-            'items.*.stock_request_item_id' => 'required|exists:stock_request_items,id',
+            'items.*.stock_request_item_id' => [
+                'required',
+                Rule::exists('stock_request_items', 'id')->where('stock_request_id', $stockRequest->id),
+            ],
             'items.*.batch_no' => 'required|string',
             'items.*.dispatch_quantity' => 'required|numeric|min:0.001',
         ]);
@@ -804,7 +892,7 @@ class InventoryController extends Controller
             $transfer = $inventoryService->dispatchStockRequest(
                 $stockRequest,
                 $data['items'],
-                auth()->id() ?? 1,
+                $user->id,
                 $data['dispatch_reference'] ?? null,
                 $data['remarks'] ?? null
             );
@@ -825,7 +913,17 @@ class InventoryController extends Controller
             abort(403, 'Unauthorized company boundary access.');
         }
 
-        if (!in_array($transfer->status, ['in_transit', 'partially_received', 'pending'])) {
+        $destGodown = $transfer->destGodown;
+        $this->requireAuthorizedUser(
+            $companyId,
+            'transfers',
+            ['add', 'edit', 'approve', 'all'],
+            $transfer->dest_branch_id ?? $destGodown?->branch_id,
+            $destGodown?->department_id,
+            ['discrepancies']
+        );
+
+        if (!in_array($transfer->status, ['in_transit', 'partially_received'])) {
             return back()->withErrors(['error' => "Transfer is not in transit or eligible for receipt."]);
         }
 
@@ -841,10 +939,23 @@ class InventoryController extends Controller
             abort(403, 'Unauthorized company boundary access.');
         }
 
+        $destGodown = $transfer->destGodown;
+        $user = $this->requireAuthorizedUser(
+            $companyId,
+            'transfers',
+            ['add', 'edit', 'approve', 'all'],
+            $transfer->dest_branch_id ?? $destGodown?->branch_id,
+            $destGodown?->department_id,
+            ['discrepancies']
+        );
+
         $data = $request->validate([
             'receiver_remarks' => 'nullable|string',
             'items' => 'required|array|min:1',
-            'items.*.transfer_item_id' => 'required|exists:stock_transfer_items,id',
+            'items.*.transfer_item_id' => [
+                'required',
+                Rule::exists('stock_transfer_items', 'id')->where('stock_transfer_id', $transfer->id),
+            ],
             'items.*.received_qty' => 'required|numeric|min:0',
             'items.*.damaged_qty' => 'nullable|numeric|min:0',
             'items.*.shortage_qty' => 'nullable|numeric|min:0',
@@ -858,10 +969,11 @@ class InventoryController extends Controller
             $inventoryService->receiveTransferWithDiscrepancies(
                 $transfer,
                 $data['items'],
-                auth()->id() ?? 1,
+                $user->id,
                 $data['receiver_remarks'] ?? null
             );
 
+            $transfer->refresh();
             AuditLog::log('inventory', 'receipt', "Confirmed receipt for transfer {$transfer->transfer_no} (Status: {$transfer->status})");
             return redirect()->route('inventory.transfers')->with('success', "Transfer {$transfer->transfer_no} receipt confirmation recorded (Status: {$transfer->status}).");
         } catch (\Exception $e) {
@@ -898,13 +1010,14 @@ class InventoryController extends Controller
 
         $discrepancy->load([
             'transfer.dispatcher', 'transfer.receiver', 'request.fromDepartment',
-            'item.unit', 'batch', 'sourceGodown', 'destGodown',
-            'creator', 'investigator', 'resolver', 'stockAdjustment.journalEntry',
-            'approvals.approver'
+            'item.unit', 'batch', 'quarantineBatch', 'sourceGodown', 'destGodown',
+            'creator', 'investigator', 'financialApprover', 'disposer', 'resolver',
+            'stockAdjustment.journalEntry', 'approvals.approver'
         ]);
 
         $sourceBatches = StockBatch::where('godown_id', $discrepancy->source_godown_id)
             ->where('item_id', $discrepancy->item_id)
+            ->where('status', 'active')
             ->where('quantity', '>', 0)
             ->get();
 
@@ -918,15 +1031,21 @@ class InventoryController extends Controller
             abort(403, 'Unauthorized company boundary access.');
         }
 
+        $user = $this->requireAuthorizedUser($companyId, 'discrepancies', ['add', 'edit', 'approve', 'all'], $discrepancy->branch_id);
+
         $data = $request->validate([
             'investigation_remarks' => 'required|string|min:3',
         ]);
 
-        $inventoryService = new InventoryService();
-        $inventoryService->investigateDiscrepancy($discrepancy, $data['investigation_remarks'], auth()->id() ?? 1);
+        try {
+            $inventoryService = new InventoryService();
+            $inventoryService->investigateDiscrepancy($discrepancy, $data['investigation_remarks'], $user->id);
 
-        AuditLog::log('inventory', 'discrepancy_investigate', "Investigated discrepancy #{$discrepancy->id}");
-        return back()->with('success', "Discrepancy #{$discrepancy->id} updated to Under Investigation.");
+            AuditLog::log('inventory', 'discrepancy_investigate', "Investigated discrepancy #{$discrepancy->id}");
+            return back()->with('success', "Discrepancy #{$discrepancy->id} updated to Under Investigation.");
+        } catch (\Exception $e) {
+            return back()->withErrors(['error' => $e->getMessage()]);
+        }
     }
 
     public function discrepancySubmitWriteOff(Request $request, StockDiscrepancy $discrepancy)
@@ -936,15 +1055,21 @@ class InventoryController extends Controller
             abort(403, 'Unauthorized company boundary access.');
         }
 
+        $user = $this->requireAuthorizedUser($companyId, 'discrepancies', ['add', 'edit', 'approve', 'all'], $discrepancy->branch_id);
+
         $data = $request->validate([
             'reason' => 'required|string|min:3',
         ]);
 
-        $inventoryService = new InventoryService();
-        $inventoryService->submitDiscrepancyWriteOff($discrepancy, $data['reason'], auth()->id() ?? 1);
+        try {
+            $inventoryService = new InventoryService();
+            $inventoryService->submitDiscrepancyWriteOff($discrepancy, $data['reason'], $user->id);
 
-        AuditLog::log('inventory', 'discrepancy_writeoff_submit', "Submitted write-off for discrepancy #{$discrepancy->id}");
-        return back()->with('success', "Discrepancy #{$discrepancy->id} submitted for Write-Off Approval.");
+            AuditLog::log('inventory', 'discrepancy_writeoff_submit', "Submitted write-off for discrepancy #{$discrepancy->id}");
+            return back()->with('success', "Discrepancy #{$discrepancy->id} submitted for Write-Off Approval.");
+        } catch (\Exception $e) {
+            return back()->withErrors(['error' => $e->getMessage()]);
+        }
     }
 
     public function discrepancyApproveWriteOff(Request $request, StockDiscrepancy $discrepancy)
@@ -954,10 +1079,7 @@ class InventoryController extends Controller
             abort(403, 'Unauthorized company boundary access.');
         }
 
-        $user = auth()->user();
-        if ($user && !$user->isSuperAdmin() && !$user->hasPermission('discrepancies', 'approve_write_off') && !$user->hasPermission('discrepancies', 'all') && !$user->hasPermission('inventory', 'all')) {
-            abort(403, 'Unauthorized: You do not have permission to approve discrepancy write-offs.');
-        }
+        $user = $this->requireAuthorizedUser($companyId, 'discrepancies', ['approve_write_off', 'approve', 'all'], $discrepancy->branch_id);
 
         $data = $request->validate([
             'remarks' => 'nullable|string',
@@ -965,10 +1087,10 @@ class InventoryController extends Controller
 
         try {
             $inventoryService = new InventoryService();
-            $inventoryService->approveDiscrepancyWriteOff($discrepancy, auth()->id() ?? 1, $data['remarks'] ?? null);
+            $inventoryService->approveDiscrepancyWriteOff($discrepancy, $user->id, $data['remarks'] ?? null);
 
             AuditLog::log('inventory', 'discrepancy_writeoff_approve', "Approved write-off for discrepancy #{$discrepancy->id}");
-            return back()->with('success', "Discrepancy #{$discrepancy->id} write-off approved and financial journal entry created.");
+            return back()->with('success', "Discrepancy #{$discrepancy->id} financial write-off approved and journal entry created.");
         } catch (\Exception $e) {
             return back()->withErrors(['error' => $e->getMessage()]);
         }
@@ -981,10 +1103,7 @@ class InventoryController extends Controller
             abort(403, 'Unauthorized company boundary access.');
         }
 
-        $user = auth()->user();
-        if ($user && !$user->isSuperAdmin() && !$user->hasPermission('discrepancies', 'approve_write_off') && !$user->hasPermission('discrepancies', 'all') && !$user->hasPermission('inventory', 'all')) {
-            abort(403, 'Unauthorized: You do not have permission to review or reject discrepancy write-offs.');
-        }
+        $user = $this->requireAuthorizedUser($companyId, 'discrepancies', ['approve_write_off', 'approve', 'all'], $discrepancy->branch_id);
 
         $data = $request->validate([
             'reason' => 'required|string|min:3',
@@ -992,10 +1111,51 @@ class InventoryController extends Controller
 
         try {
             $inventoryService = new InventoryService();
-            $inventoryService->rejectDiscrepancyWriteOff($discrepancy, auth()->id() ?? 1, $data['reason']);
+            $inventoryService->rejectDiscrepancyWriteOff($discrepancy, $user->id, $data['reason']);
 
             AuditLog::log('inventory', 'discrepancy_writeoff_reject', "Rejected write-off for discrepancy #{$discrepancy->id}");
             return back()->with('info', "Discrepancy #{$discrepancy->id} write-off rejected.");
+        } catch (\Exception $e) {
+            return back()->withErrors(['error' => $e->getMessage()]);
+        }
+    }
+
+    public function discrepancyConfirmPhysicalDisposal(Request $request, StockDiscrepancy $discrepancy)
+    {
+        $companyId = CompanyContextService::getActiveCompanyId();
+        if ($discrepancy->company_id != $companyId) {
+            abort(403, 'Unauthorized company boundary access.');
+        }
+
+        $destGodown = $discrepancy->destGodown;
+        $user = $this->requireAuthorizedUser(
+            $companyId,
+            'discrepancies',
+            ['approve_write_off', 'approve', 'dispose', 'edit', 'all'],
+            $discrepancy->branch_id ?? $destGodown?->branch_id,
+            $destGodown?->department_id
+        );
+
+        $data = $request->validate([
+            'disposal_qty' => 'required|numeric|gt:0',
+            'disposal_type' => 'required|string|in:scrapped,destroyed,incinerated,salvaged,landfill_disposal,returned_to_vendor',
+            'disposal_remarks' => 'required|string|min:3',
+            'disposal_evidence_ref' => 'nullable|string|max:255',
+        ]);
+
+        try {
+            $inventoryService = new InventoryService();
+            $inventoryService->confirmPhysicalDisposal(
+                $discrepancy,
+                (float)$data['disposal_qty'],
+                $data['disposal_type'],
+                $user->id,
+                $data['disposal_remarks'],
+                $data['disposal_evidence_ref'] ?? null
+            );
+
+            AuditLog::log('inventory', 'discrepancy_physical_disposal', "Confirmed physical disposal of {$data['disposal_qty']} units [{$data['disposal_type']}] for discrepancy #{$discrepancy->id}");
+            return back()->with('success', "Physical disposal of {$data['disposal_qty']} units recorded for Discrepancy #{$discrepancy->id}.");
         } catch (\Exception $e) {
             return back()->withErrors(['error' => $e->getMessage()]);
         }
@@ -1008,6 +1168,8 @@ class InventoryController extends Controller
             abort(403, 'Unauthorized company boundary access.');
         }
 
+        $user = $this->requireAuthorizedUser($companyId, 'transfers', ['add', 'edit', 'approve', 'all'], $discrepancy->branch_id, null, ['discrepancies']);
+
         $data = $request->validate([
             'quantity' => 'required|numeric|min:0.001',
             'batch_no' => 'required|string',
@@ -1015,7 +1177,7 @@ class InventoryController extends Controller
 
         try {
             $inventoryService = new InventoryService();
-            $newTransfer = $inventoryService->resolveDiscrepancyAdditionalDispatch($discrepancy, $data, auth()->id() ?? 1);
+            $newTransfer = $inventoryService->resolveDiscrepancyAdditionalDispatch($discrepancy, $data, $user->id);
 
             AuditLog::log('inventory', 'discrepancy_replacement', "Replacement dispatch {$newTransfer->transfer_no} for discrepancy #{$discrepancy->id}");
             return back()->with('success', "Replacement transfer {$newTransfer->transfer_no} dispatched.");
@@ -1031,14 +1193,31 @@ class InventoryController extends Controller
             abort(403, 'Unauthorized company boundary access.');
         }
 
+        $destGodown = $discrepancy->destGodown;
+        $user = $this->requireAuthorizedUser(
+            $companyId,
+            'transfers',
+            ['add', 'edit', 'approve', 'all'],
+            $discrepancy->branch_id ?? $destGodown?->branch_id,
+            $destGodown?->department_id,
+            ['discrepancies']
+        );
+
         $data = $request->validate([
             'delivered_quantity' => 'required|numeric|min:0.001',
             'notes' => 'required|string|min:3',
+            'delivery_reference' => 'nullable|string|max:100',
         ]);
 
         try {
             $inventoryService = new InventoryService();
-            $inventoryService->resolveDiscrepancySeparateDelivery($discrepancy, (float)$data['delivered_quantity'], auth()->id() ?? 1, $data['notes']);
+            $inventoryService->resolveDiscrepancySeparateDelivery(
+                $discrepancy,
+                (float)$data['delivered_quantity'],
+                $user->id,
+                $data['notes'],
+                $data['delivery_reference'] ?? null
+            );
 
             AuditLog::log('inventory', 'discrepancy_separate_deliv', "Confirmed separate delivery for discrepancy #{$discrepancy->id}");
             return back()->with('success', "Separate delivery confirmed and stock received into destination godown.");
@@ -1054,9 +1233,11 @@ class InventoryController extends Controller
             abort(403, 'Unauthorized company boundary access.');
         }
 
+        $user = $this->requireAuthorizedUser($companyId, 'discrepancies', ['approve_write_off', 'approve', 'edit', 'delete', 'all'], $discrepancy->branch_id);
+
         $data = $request->validate([
             'reason' => 'required|string|min:3',
-            'physical_disposition' => 'nullable|string|in:confirmed_found_at_source,confirmed_found_at_destination,carrier_reimbursed,receipt_count_corrected,authorized_requirement_cancelled',
+            'physical_disposition' => 'required|string|in:confirmed_found_at_source,confirmed_found_at_destination,carrier_reimbursed,receipt_count_corrected,authorized_requirement_cancelled',
             'reconciled_qty' => 'nullable|numeric|min:0.001',
         ]);
 
@@ -1064,13 +1245,13 @@ class InventoryController extends Controller
             $inventoryService = new InventoryService();
             $inventoryService->cancelOutstandingDiscrepancy(
                 $discrepancy,
-                auth()->id() ?? 1,
+                $user->id,
                 $data['reason'],
-                $data['physical_disposition'] ?? 'receipt_count_corrected',
+                $data['physical_disposition'],
                 isset($data['reconciled_qty']) ? (float)$data['reconciled_qty'] : null
             );
 
-            AuditLog::log('inventory', 'discrepancy_cancel', "Reconciled & cancelled discrepancy #{$discrepancy->id} (Disposition: " . ($data['physical_disposition'] ?? 'receipt_count_corrected') . ")");
+            AuditLog::log('inventory', 'discrepancy_cancel', "Reconciled & cancelled discrepancy #{$discrepancy->id} (Disposition: {$data['physical_disposition']})");
             return back()->with('info', "Discrepancy #{$discrepancy->id} reconciled and cancelled successfully.");
         } catch (\Exception $e) {
             return back()->withErrors(['error' => $e->getMessage()]);
@@ -1096,6 +1277,8 @@ class InventoryController extends Controller
             abort(403, 'Unauthorized company boundary access.');
         }
 
+        $user = $this->requireAuthorizedUser($companyId, 'branch_stock_config', ['edit', 'approve', 'all'], $branch->id);
+
         $data = $request->validate([
             'stock_mode' => 'required|in:centralized,multiple_locations',
             'central_godown_id' => [
@@ -1105,7 +1288,7 @@ class InventoryController extends Controller
         ]);
 
         $inventoryService = new InventoryService();
-        $inventoryService->configureBranchStock($branch, $data['stock_mode'], $data['central_godown_id'] ?? null, auth()->id() ?? 1);
+        $inventoryService->configureBranchStock($branch, $data['stock_mode'], $data['central_godown_id'] ?? null, $user->id);
 
         AuditLog::log('inventory', 'config_branch', "Updated stock mode to {$data['stock_mode']} for Branch {$branch->name}");
         return back()->with('success', "Stock configuration updated for Branch {$branch->name}.");
@@ -1117,6 +1300,8 @@ class InventoryController extends Controller
         if ($department->company_id != $companyId) {
             abort(403, 'Unauthorized company boundary access.');
         }
+
+        $user = $this->requireAuthorizedUser($companyId, 'branch_stock_config', ['edit', 'approve', 'all'], $department->branch_id);
 
         $data = $request->validate([
             'maintains_stock' => 'required|boolean',
@@ -1137,7 +1322,7 @@ class InventoryController extends Controller
                 (bool)$data['maintains_stock'],
                 $data['default_godown_id'] ?? null,
                 $data['source_godown_id'] ?? null,
-                auth()->id() ?? 1
+                $user->id
             );
 
             AuditLog::log('inventory', 'config_department', "Updated department stock configuration for {$department->name}");

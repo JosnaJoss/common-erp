@@ -37,4 +37,11 @@ class StockTransferReceipt extends Model
     {
         return $this->hasMany(StockTransferReceiptItem::class, 'stock_transfer_receipt_id');
     }
+
+    protected static function booted()
+    {
+        static::deleting(function ($receipt) {
+            throw new \Exception("Cannot delete Stock Transfer Receipt #{$receipt->receipt_no} because historical receipt audit records must be preserved.");
+        });
+    }
 }

@@ -685,9 +685,22 @@ class InternalStockMovementAndDepartmentInventoryTest extends TestCase
         );
 
         $discrepancy->refresh();
-        $this->assertEquals('resolved', $discrepancy->status);
+        $this->assertEquals('pending_physical_disposal', $discrepancy->status);
         $this->assertEquals('loss_write_off', $discrepancy->resolution_type);
         $this->assertNotNull($discrepancy->stock_adjustment_id);
+
+        // Confirm explicit physical disposal to complete resolution
+        $this->inventoryService->confirmPhysicalDisposal(
+            $discrepancy,
+            5.000,
+            'scrapped',
+            $branchManager->id,
+            'Physical disposal verified after write-off',
+            'SCRAP-WO-02'
+        );
+
+        $discrepancy->refresh();
+        $this->assertEquals('resolved', $discrepancy->status);
 
         // Verify Stock Adjustment & Double-Entry Journal Entry
         $adj = StockAdjustment::find($discrepancy->stock_adjustment_id);
@@ -785,7 +798,8 @@ class InternalStockMovementAndDepartmentInventoryTest extends TestCase
         $this->inventoryService->cancelOutstandingDiscrepancy(
             $discrepancy,
             $this->adminUser->id,
-            'Production batch already finalized with 28 KG, remaining 2 KG cancelled'
+            'Production batch already finalized with 28 KG, remaining 2 KG cancelled',
+            'authorized_requirement_cancelled'
         );
 
         $discrepancy->refresh();
@@ -1050,7 +1064,20 @@ class InternalStockMovementAndDepartmentInventoryTest extends TestCase
             'Damaged stock write-off approved'
         );
 
-        // Verify quarantined batch reduced to 0
+        $damagedDisc->refresh();
+        $this->assertEquals('pending_physical_disposal', $damagedDisc->status);
+
+        // Confirm physical disposal of 5 kg damaged goods
+        $this->inventoryService->confirmPhysicalDisposal(
+            $damagedDisc,
+            5.000,
+            'destroyed',
+            $approverUser->id,
+            'Damaged 5 kg physically destroyed at facility',
+            'CERT-EXACT-01'
+        );
+
+        // Verify quarantined batch reduced to 0 after physical disposal
         $quarantineBatch->refresh();
         $this->assertEquals(0.000, (float)$quarantineBatch->quantity);
 
@@ -1093,6 +1120,7 @@ class InternalStockMovementAndDepartmentInventoryTest extends TestCase
             'branch_id' => $this->branch->id,
             'stock_transfer_id' => $transfer->id,
             'item_id' => $this->testItem->id,
+            'batch_id' => $this->testBatch->id,
             'source_godown_id' => $this->mainWarehouse->id,
             'dest_godown_id' => $this->productionStore->id,
             'dispatched_qty' => 10.000,
@@ -1153,6 +1181,7 @@ class InternalStockMovementAndDepartmentInventoryTest extends TestCase
             'branch_id' => $this->branch->id,
             'stock_transfer_id' => $transfer->id,
             'item_id' => $this->testItem->id,
+            'batch_id' => $this->testBatch->id,
             'source_godown_id' => $this->mainWarehouse->id,
             'dest_godown_id' => $this->productionStore->id,
             'dispatched_qty' => 15.000,

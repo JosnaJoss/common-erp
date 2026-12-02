@@ -182,54 +182,55 @@ Route::middleware(['auth', 'company.context'])->group(function () {
 
     // Stock & Inventory
     Route::prefix('inventory')->name('inventory.')->group(function () {
-        Route::get('/overview', [InventoryController::class, 'overview'])->name('overview');
-        Route::get('/movements', [InventoryController::class, 'movements'])->name('movements');
-        Route::get('/inward', [InventoryController::class, 'inwardCreate'])->name('inward.create');
-        Route::post('/inward', [InventoryController::class, 'inwardStore'])->name('inward.store');
-        Route::get('/outward', [InventoryController::class, 'outwardCreate'])->name('outward.create');
-        Route::post('/outward', [InventoryController::class, 'outwardStore'])->name('outward.store');
-        Route::get('/transfers', [InventoryController::class, 'transfers'])->name('transfers');
-        Route::post('/transfers', [InventoryController::class, 'transferStore'])->name('transfers.store');
-        Route::post('/transfers/{transfer}/dispatch', [InventoryController::class, 'transferDispatch'])->name('transfers.dispatch');
+        Route::get('/overview', [InventoryController::class, 'overview'])->name('overview')->middleware('permission:stock_overview,view');
+        Route::get('/movements', [InventoryController::class, 'movements'])->name('movements')->middleware('permission:stock_overview,view');
+        Route::get('/inward', [InventoryController::class, 'inwardCreate'])->name('inward.create')->middleware('permission:inward,add');
+        Route::post('/inward', [InventoryController::class, 'inwardStore'])->name('inward.store')->middleware('permission:inward,add');
+        Route::get('/outward', [InventoryController::class, 'outwardCreate'])->name('outward.create')->middleware('permission:outward,add');
+        Route::post('/outward', [InventoryController::class, 'outwardStore'])->name('outward.store')->middleware('permission:outward,add');
+        Route::get('/transfers', [InventoryController::class, 'transfers'])->name('transfers')->middleware('permission:transfers,view');
+        Route::post('/transfers', [InventoryController::class, 'transferStore'])->name('transfers.store')->middleware('permission:transfers,add');
+        Route::post('/transfers/{transfer}/dispatch', [InventoryController::class, 'transferDispatch'])->name('transfers.dispatch')->middleware('permission:transfers,add');
         Route::post('/transfers/{transfer}/receive', [InventoryController::class, 'transferReceive'])->name('transfers.receive');
-        Route::get('/adjustments', [InventoryController::class, 'adjustments'])->name('adjustments');
-        Route::post('/adjustments', [InventoryController::class, 'adjustmentStore'])->name('adjustments.store');
-        Route::get('/alerts', [InventoryController::class, 'alerts'])->name('alerts');
-        Route::get('/opening-stock', [InventoryController::class, 'openingStock'])->name('opening_stock.index');
-        Route::post('/opening-stock', [InventoryController::class, 'openingStockStore'])->name('opening_stock.store');
+        Route::get('/adjustments', [InventoryController::class, 'adjustments'])->name('adjustments')->middleware('permission:adjustments,view');
+        Route::post('/adjustments', [InventoryController::class, 'adjustmentStore'])->name('adjustments.store')->middleware('permission:adjustments,add');
+        Route::get('/alerts', [InventoryController::class, 'alerts'])->name('alerts')->middleware('permission:alerts,view');
+        Route::get('/opening-stock', [InventoryController::class, 'openingStock'])->name('opening_stock.index')->middleware('permission:inward,add');
+        Route::post('/opening-stock', [InventoryController::class, 'openingStockStore'])->name('opening_stock.store')->middleware('permission:inward,add');
 
         // Internal Stock Requests
-        Route::get('/requests', [InventoryController::class, 'requests'])->name('requests.index');
-        Route::get('/requests/create', [InventoryController::class, 'requestCreate'])->name('requests.create');
-        Route::post('/requests', [InventoryController::class, 'requestStore'])->name('requests.store');
-        Route::get('/requests/{stockRequest}', [InventoryController::class, 'requestShow'])->name('requests.show');
-        Route::post('/requests/{stockRequest}/approve', [InventoryController::class, 'requestApprove'])->name('requests.approve');
-        Route::post('/requests/{stockRequest}/reject', [InventoryController::class, 'requestReject'])->name('requests.reject');
-        Route::get('/requests/{stockRequest}/dispatch', [InventoryController::class, 'dispatchCreate'])->name('requests.dispatch.create');
-        Route::post('/requests/{stockRequest}/dispatch', [InventoryController::class, 'dispatchStore'])->name('requests.dispatch.store');
+        Route::get('/requests', [InventoryController::class, 'requests'])->name('requests.index')->middleware('permission:requests,view');
+        Route::get('/requests/create', [InventoryController::class, 'requestCreate'])->name('requests.create')->middleware('permission:requests,add');
+        Route::post('/requests', [InventoryController::class, 'requestStore'])->name('requests.store')->middleware('permission:requests,add');
+        Route::get('/requests/{stockRequest}', [InventoryController::class, 'requestShow'])->name('requests.show')->middleware('permission:requests,view');
+        Route::post('/requests/{stockRequest}/approve', [InventoryController::class, 'requestApprove'])->name('requests.approve')->middleware('permission:requests,approve');
+        Route::post('/requests/{stockRequest}/reject', [InventoryController::class, 'requestReject'])->name('requests.reject')->middleware('permission:requests,approve');
+        Route::get('/requests/{stockRequest}/dispatch', [InventoryController::class, 'dispatchCreate'])->name('requests.dispatch.create')->middleware('permission:transfers,add');
+        Route::post('/requests/{stockRequest}/dispatch', [InventoryController::class, 'dispatchStore'])->name('requests.dispatch.store')->middleware('permission:transfers,add');
 
         // Transfer Receipts
         Route::get('/transfers/{transfer}/receipt', [InventoryController::class, 'receiptCreate'])->name('transfers.receipt.create');
         Route::post('/transfers/{transfer}/receipt', [InventoryController::class, 'receiptStore'])->name('transfers.receipt.store');
 
         // Discrepancy Management
-        Route::get('/discrepancies', [InventoryController::class, 'discrepancies'])->name('discrepancies.index');
-        Route::get('/discrepancies/{discrepancy}', [InventoryController::class, 'discrepancyShow'])->name('discrepancies.show');
+        Route::get('/discrepancies', [InventoryController::class, 'discrepancies'])->name('discrepancies.index')->middleware('permission:discrepancies,view');
+        Route::get('/discrepancies/{discrepancy}', [InventoryController::class, 'discrepancyShow'])->name('discrepancies.show')->middleware('permission:discrepancies,view');
         Route::post('/discrepancies/{discrepancy}/investigate', [InventoryController::class, 'discrepancyInvestigate'])->name('discrepancies.investigate');
         Route::post('/discrepancies/{discrepancy}/write-off-submit', [InventoryController::class, 'discrepancySubmitWriteOff'])->name('discrepancies.write_off.submit');
-        Route::post('/discrepancies/{discrepancy}/write-off-approve', [InventoryController::class, 'discrepancyApproveWriteOff'])->name('discrepancies.write_off.approve');
-        Route::post('/discrepancies/{discrepancy}/write-off-reject', [InventoryController::class, 'discrepancyRejectWriteOff'])->name('discrepancies.write_off.reject');
+        Route::post('/discrepancies/{discrepancy}/write-off-approve', [InventoryController::class, 'discrepancyApproveWriteOff'])->name('discrepancies.write_off.approve')->middleware('permission:discrepancies,approve');
+        Route::post('/discrepancies/{discrepancy}/write-off-reject', [InventoryController::class, 'discrepancyRejectWriteOff'])->name('discrepancies.write_off.reject')->middleware('permission:discrepancies,approve');
+        Route::post('/discrepancies/{discrepancy}/physical-disposal', [InventoryController::class, 'discrepancyConfirmPhysicalDisposal'])->name('discrepancies.physical_disposal');
         Route::post('/discrepancies/{discrepancy}/additional-dispatch', [InventoryController::class, 'discrepancyResolveAdditionalDispatch'])->name('discrepancies.additional_dispatch');
         Route::post('/discrepancies/{discrepancy}/separate-delivery', [InventoryController::class, 'discrepancyResolveSeparateDelivery'])->name('discrepancies.separate_delivery');
         Route::post('/discrepancies/{discrepancy}/cancel', [InventoryController::class, 'discrepancyCancelOutstanding'])->name('discrepancies.cancel');
 
         // Stock Configuration
-        Route::get('/stock-configuration', [InventoryController::class, 'stockConfiguration'])->name('configuration');
-        Route::post('/branches/{branch}/stock-config', [InventoryController::class, 'branchStockConfigUpdate'])->name('branches.stock_config');
-        Route::post('/departments/{department}/stock-config', [InventoryController::class, 'departmentStockConfigUpdate'])->name('departments.stock_config');
+        Route::get('/stock-configuration', [InventoryController::class, 'stockConfiguration'])->name('configuration')->middleware('permission:branch_stock_config,view');
+        Route::post('/branches/{branch}/stock-config', [InventoryController::class, 'branchStockConfigUpdate'])->name('branches.stock_config')->middleware('permission:branch_stock_config,edit');
+        Route::post('/departments/{department}/stock-config', [InventoryController::class, 'departmentStockConfigUpdate'])->name('departments.stock_config')->middleware('permission:branch_stock_config,edit');
 
         // Inventory & Movement Reports
-        Route::prefix('reports')->name('reports.')->group(function () {
+        Route::prefix('reports')->name('reports.')->middleware('permission:stock_reports,view')->group(function () {
             Route::get('/stock-requests', [InventoryController::class, 'reportStockRequests'])->name('requests');
             Route::get('/stock-transfers', [InventoryController::class, 'reportStockTransfers'])->name('transfers');
             Route::get('/pending-receipts', [InventoryController::class, 'reportPendingReceipts'])->name('pending_receipts');
